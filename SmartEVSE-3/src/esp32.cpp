@@ -484,6 +484,37 @@ void writeMqttCaCert(const String& cert) {
 }
 
 #if MQTT
+#if SMART_EVSE_IDLE_POWER_SAVE && MQTT_ESP
+// A fresh clean MQTT session must reconstruct the subscription set.
+static std::atomic<uint32_t> mainsMqttSession{0};
+
+static void updateMainsMqttSubscription() {
+    static uint32_t seenSession = 0;
+    static int requested = -1; // unknown, unsubscribed, subscribed
+    static uint32_t lastAttempt = 0;
+    const uint32_t session = mainsMqttSession.load();
+    if (!MQTTclient.connected || !MQTTclient.client || !session) {
+        requested = -1;
+        return;
+    }
+    if (session != seenSession) {
+        seenSession = session;
+        requested = -1;
+        lastAttempt = millis() - 500u;
+    }
+    const int want = ApiMainsMeterSuspended() ? 0 : 1;
+    if (want == requested || uint32_t(millis() - lastAttempt) < 500u) return;
+    lastAttempt = millis();
+    const String topic = MQTTprefix + "/Set/MainsMeter";
+    // On a fresh clean session an omitted topic is already unsubscribed.
+    // Send an explicit UNSUBSCRIBE as well to cover a previously active topic.
+    const int id = want ? esp_mqtt_client_subscribe(MQTTclient.client, topic.c_str(), 1)
+                        : esp_mqtt_client_unsubscribe(MQTTclient.client, topic.c_str());
+    if (id >= 0) requested = want;
+    // On enqueue failure retry; freshness gating is independent of SUBACK.
+}
+#endif
+
 void mqtt_receive_callback(const String topic, const String payload) {
     if (topic == MQTTprefix + "/Set/Mode") {
         if (payload == "Off") {
@@ -538,6 +569,10 @@ void mqtt_receive_callback(const String topic, const String payload) {
     } else if (topic == MQTTprefix + "/Set/MainsMeter") {
         if (MainsMeter.Type != EM_API || LoadBl >= 2)
             return;
+#if SMART_EVSE_IDLE_POWER_SAVE
+        if (ApiMainsMeterSuspended()) return;
+        const uint32_t mainsToken = ApiMainsMeterSampleToken();
+#endif
 
         int32_t L1, L2, L3, W, WH;
         int n = sscanf(payload.c_str(), "%d:%d:%d:%d:%d", &L1, &L2, &L3, &W, &WH);
@@ -546,11 +581,14 @@ void mqtt_receive_callback(const String topic, const String payload) {
         if ((n == 3 || n == 5) && (L1 > -2000 && L1 < 2000) && (L2 > -2000 && L2 < 2000) && (L3 > -2000 && L3 < 2000)) {
             // We expect 5 values (and accept -1 for unknown values)
             if (LoadBl < 2) {
-                MainsMeter.setTimeout(COMM_TIMEOUT);
                 MainsMeter.Irms[0] = L1;
                 MainsMeter.Irms[1] = L2;
                 MainsMeter.Irms[2] = L3;
                 CalcIsum();
+                MainsMeter.setTimeout(COMM_TIMEOUT);
+#if SMART_EVSE_IDLE_POWER_SAVE
+                ApiMainsMeterSampleReceived(mainsToken);
+#endif
             }
             if (n == 5) {
                 if (W > -1) {
@@ -769,8 +807,22 @@ void printRFID(char *buf) {
 
 
 void SetupMQTTClient() {
-    // Set up subscriptions
+    // Set up subscriptions. MQTT has no wildcard exclusion operator.
+#if SMART_EVSE_IDLE_POWER_SAVE && MQTT_ESP
+    static const char *const commandTopics[] = {
+        "/Set/Mode", "/Set/CustomButton", "/Set/CurrentOverride",
+        "/Set/CurrentMaxSumMains", "/Set/CPPWMOverride", "/Set/EVMeter",
+        "/Set/CircuitMeter", "/Set/HomeBatteryCurrent", "/Set/RequiredEVCCID",
+        "/Set/ColorOff", "/Set/ColorNormal", "/Set/ColorSmart", "/Set/ColorSolar",
+        "/Set/ColorCustom", "/Set/CableLock", "/Set/EnableC2", "/Set/RFID"
+    };
+    for (const char *suffix : commandTopics)
+        MQTTclient.subscribe(MQTTprefix + suffix, 1);
+    // The main loop adds/removes only MainsMeter, according to the pilot.
+    mainsMqttSession.fetch_add(1);
+#else
     MQTTclient.subscribe(MQTTprefix + "/Set/#",1);
+#endif
     MQTTclient.publish(MQTTprefix+"/connected", "online", true, 0);
 
     // Local helper: build a per-call payload buffer when state_topic /
@@ -1563,7 +1615,7 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         // Avoids ~3 KB heap churn every few seconds when the web statuspage polls.
 #if SMART_EVSE_IDLE_POWER_SAVE
         // Reserve additional space for the power-saving status fields.
-        static DynamicJsonDocument doc(3200);
+        static DynamicJsonDocument doc(3264);
 #else
         static DynamicJsonDocument doc(3072); // https://arduinojson.org/v6/assistant/
 #endif
@@ -1760,6 +1812,8 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["power_saving"]["cpu_frequency_mhz"] = getCpuFrequencyMhz();
         doc["power_saving"]["lcd_sleeping"] = GLCD_IsSleeping();
         doc["power_saving"]["idle_active"] = IdlePowerDisplayRequested();
+        doc["power_saving"]["mains_meter_suspended"] = ApiMainsMeterSuspended();
+        doc["power_saving"]["mains_meter_fresh"] = ApiMainsMeterFresh();
 #endif
 
         doc["color"]["off"]["R"] = ColorOff[0];
@@ -2186,12 +2240,36 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         if(MainsMeter.Type == EM_API) {
             if(request->hasParam("L1") && request->hasParam("L2") && request->hasParam("L3")) {
                 if (LoadBl < 2) {
-                    MainsMeter.Irms[0] = request->getParam("L1")->value().toInt();
-                    MainsMeter.Irms[1] = request->getParam("L2")->value().toInt();
-                    MainsMeter.Irms[2] = request->getParam("L3")->value().toInt();
-
+#if SMART_EVSE_IDLE_POWER_SAVE
+                    const uint32_t mainsToken = ApiMainsMeterSampleToken();
+                    if (ApiMainsMeterManaged()) {
+                        int32_t values[3];
+                        const char *keys[] = {"L1", "L2", "L3"};
+                        for (int i = 0; i < 3; ++i) {
+                            const String raw = request->getParam(keys[i])->value();
+                            char *end = nullptr;
+                            const long value = strtol(raw.c_str(), &end, 10);
+                            if (end == raw.c_str() || *end != '\0' ||
+                                value <= -2000 || value >= 2000) {
+                                mg_http_reply(c, 400, "Content-Type: application/json\r\n",
+                                              "{\"error\":\"invalid mains current\"}\n");
+                                return true;
+                            }
+                            values[i] = value;
+                        }
+                        for (int i = 0; i < 3; ++i) MainsMeter.Irms[i] = values[i];
+                    } else
+#endif
+                    {
+                        MainsMeter.Irms[0] = request->getParam("L1")->value().toInt();
+                        MainsMeter.Irms[1] = request->getParam("L2")->value().toInt();
+                        MainsMeter.Irms[2] = request->getParam("L3")->value().toInt();
+                    }
                     CalcIsum();
                     MainsMeter.setTimeout(COMM_TIMEOUT);
+#if SMART_EVSE_IDLE_POWER_SAVE
+                    ApiMainsMeterSampleReceived(mainsToken);
+#endif
                     for (int x = 0; x < 3; x++) {
                         char key[4]; snprintf(key, sizeof(key), "L%d", x + 1);
                         doc["original"][key] = IrmsOriginal[x];
@@ -3520,6 +3598,9 @@ static void idlePowerLoop() {
 void loop() {
 #if SMART_EVSE_IDLE_POWER_SAVE
     idlePowerLoop();
+#if MQTT && MQTT_ESP
+    updateMainsMqttSubscription();
+#endif
 #endif
 
     network_loop();

@@ -137,6 +137,13 @@ void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event
         String topic2 = String(event->topic).substring(0,event->topic_len);
         String payload2 = String(event->data).substring(0,event->data_len);
         //_LOG_A("Received MQTT EVENT DATA: topic=%s, payload=%s.\n", topic2.c_str(), payload2.c_str());
+#if SMART_EVSE_IDLE_POWER_SAVE
+        // Retained values are cached history, not a new measurement.
+        // Also reject fragmented meter messages; the expected payload is short.
+        if (ApiMainsMeterManaged() && topic2 == MQTTprefix + "/Set/MainsMeter" &&
+            (event->retain || event->current_data_offset != 0 ||
+             event->total_data_len != event->data_len)) break;
+#endif
         mqtt_receive_callback(topic2, payload2);
         }
         break;

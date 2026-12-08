@@ -656,6 +656,69 @@ static void SetContactor1(bool on) {
 }
 
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+// A generation changes on each suspend/resume and scope change. Bit 0 is
+// the suspension flag. In-flight samples from an old generation cannot
+// authorize charging in a new one. Only the EVSE task changes generation.
+static std::atomic<uint32_t> apiMainsGeneration{2};
+static std::atomic<uint32_t> apiMainsFreshGeneration{0};
+static std::atomic<uint32_t> apiMainsSampleMillis{0};
+
+bool ApiMainsMeterManaged() {
+#if MQTT_ESP
+    return LoadBl == 0 && MainsMeter.Type == EM_API && !OcppMode;
+#else
+    return false;
+#endif
+}
+
+bool ApiMainsMeterSuspended() {
+    return ApiMainsMeterManaged() && (apiMainsGeneration.load() & 1u);
+}
+
+uint32_t ApiMainsMeterSampleToken() {
+    return apiMainsGeneration.load();
+}
+
+void ApiMainsMeterSampleReceived(uint32_t token) {
+    if (!ApiMainsMeterManaged() || (token & 1u) ||
+        token != apiMainsGeneration.load()) return;
+    apiMainsSampleMillis.store(millis());
+    apiMainsFreshGeneration.store(token);
+}
+
+bool ApiMainsMeterFresh() {
+    const uint32_t generation = apiMainsGeneration.load();
+    return ApiMainsMeterManaged() && !(generation & 1u) &&
+           apiMainsFreshGeneration.load() == generation &&
+           uint32_t(millis() - apiMainsSampleMillis.load()) < COMM_TIMEOUT * 1000u &&
+           MainsMeter.Timeout != 0 && apiMainsGeneration.load() == generation;
+}
+
+bool ApiMainsMeterReadyForCharging() {
+    return !ApiMainsMeterManaged() || Mode == MODE_NORMAL || ApiMainsMeterFresh();
+}
+
+static void UpdateApiMainsMeterIdle() {
+    static bool wasManaged = false;
+    const bool managed = ApiMainsMeterManaged();
+    const uint32_t generation = apiMainsGeneration.load();
+    // Require a genuine State A with CP enabled, not merely an apparent
+    // unplugged voltage during a deliberate pilot disconnect.
+    const bool suspend = managed && State == STATE_A && pilot == PILOT_12V &&
+        !PilotDisconnected && !CPDutyOverride &&
+        digitalRead(PIN_CPOFF) == LOW && !Contactor1CommandedOn.load();
+    if (managed == wasManaged && suspend == bool(generation & 1u)) return;
+    wasManaged = managed;
+    if (managed && !suspend) MainsMeter.setTimeout(COMM_TIMEOUT); // wake grace, not freshness
+    apiMainsGeneration.store(((generation + 2u) & ~1u) | (suspend ? 1u : 0u));
+    if (suspend) MainsMeter.setTimeout(0); // invalidate the old communication window
+#if MQTT
+    lastMqttUpdate = 10; // publish plug status promptly even with access denied
+#endif
+}
+#endif
+
 void setState(uint8_t NewState) { //c
     if (State != NewState) {
         char Str[50];
@@ -835,6 +898,9 @@ uint8_t Pilot() {
 // returns 0 if there is no current available
 // only runs on the Master or when loadbalancing Disabled
 char IsCurrentAvailable(void) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    if (!ApiMainsMeterReadyForCharging()) return 0;
+#endif
     uint8_t n, ActiveEVSE = 0;
     int Baseload, Baseload_Circuit, TotalCurrent = 0;
 //TODO debug:
@@ -1468,7 +1534,16 @@ void Timer1S_singlerun(void) {
 
     // Mainsmeter defined, and power sharing set to Disabled or Master
     if (MainsMeter.Type && LoadBl < 2) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+        if (!ApiMainsMeterSuspended()) {
+        // If a normal-mode session changes to Smart/Solar without a fresh
+        // API sample, stop it rather than regulating from cached currents.
+        const bool activeWithoutData = ApiMainsMeterManaged() &&
+            State == STATE_C && !ApiMainsMeterFresh();
+        if ((MainsMeter.Timeout == 0 || activeWithoutData) && !(ErrorFlags & CT_NOCOMM) && Mode != MODE_NORMAL) {
+#else
         if ( MainsMeter.Timeout == 0 && !(ErrorFlags & CT_NOCOMM) && Mode != MODE_NORMAL) { // timeout if current measurement takes > 10 secs
+#endif
             // When power sharing is set to Disabled/Master, and in Normal mode, do not timeout;
             // there might be MainsMeter/EVMeter configured that can be retrieved through the API.
             setErrorFlags(CT_NOCOMM);
@@ -1479,6 +1554,9 @@ void Timer1S_singlerun(void) {
         } else {
             if (MainsMeter.Timeout) MainsMeter.Timeout--;
         }
+#if SMART_EVSE_IDLE_POWER_SAVE
+        }
+#endif
     // We are a Node, we will timeout if there is no communication with the Master controller.
     } else if (LoadBl > 1) {
         if (MainsMeter.Timeout == 0 && !(ErrorFlags & CT_NOCOMM)) {
@@ -1519,7 +1597,11 @@ void Timer1S_singlerun(void) {
         CircuitMeter.setTimeout(COMM_CIRCTIMEOUT);
 
     // Clear communication error, if present
-    if ((ErrorFlags & CT_NOCOMM) && MainsMeter.Timeout) clearErrorFlags(CT_NOCOMM);
+    if ((ErrorFlags & CT_NOCOMM) && MainsMeter.Timeout
+#if SMART_EVSE_IDLE_POWER_SAVE
+        && (!ApiMainsMeterManaged() || ApiMainsMeterFresh())
+#endif
+       ) clearErrorFlags(CT_NOCOMM);
 
     if ((ErrorFlags & EV_NOCOMM) && EVMeter.Timeout) clearErrorFlags(EV_NOCOMM);
 
@@ -2471,6 +2553,9 @@ void Timer10ms_singlerun(void) {
     ExtSwitch.CheckSwitch();
     // sample the Pilot line
     pilot = Pilot();
+#if SMART_EVSE_IDLE_POWER_SAVE
+    UpdateApiMainsMeterIdle();
+#endif
 
     // ############### EVSE State A #################
 
@@ -2491,6 +2576,9 @@ void Timer10ms_singlerun(void) {
             setChargeDelay(0);                                              // Clear ChargeDelay when disconnected.
             if (!EVMeter.ResetKwh) EVMeter.ResetKwh = 1;                    // when set, reset EV kWh meter on state B->C change.
         } else if ( pilot == PILOT_9V && ErrorFlags == NO_ERROR
+#if SMART_EVSE_IDLE_POWER_SAVE
+            && ApiMainsMeterReadyForCharging()
+#endif
             && ChargeDelay == 0 && AccessStatus == ON && State != STATE_COMM_B
 #if MODEM
             && State != STATE_MODEM_REQUEST && State != STATE_MODEM_WAIT && State != STATE_MODEM_DONE   // switch to State B ?
@@ -2522,6 +2610,12 @@ void Timer10ms_singlerun(void) {
                 ActivationMode = 30;                                        // Activation mode is triggered if state C is not entered in 30 seconds.
                 AccessTimer = 0;
             } else setErrorFlags(LESS_6A);                                   // Not enough power available
+#if SMART_EVSE_IDLE_POWER_SAVE
+        } else if (pilot == PILOT_9V && !ApiMainsMeterReadyForCharging() &&
+                   !(ErrorFlags & ~LESS_6A)) {
+            // Wait with contactors open; don't pulse CP off just because
+            // the first fresh API current sample has not arrived yet.
+#endif
         } else if (pilot == PILOT_9V && State != STATE_B1 && State != STATE_COMM_B && AccessStatus == ON) {
             setState(STATE_B1);
         }
@@ -2542,7 +2636,11 @@ void Timer10ms_singlerun(void) {
 
         } else if (pilot == PILOT_6V && ++StateTimer > 50) {                // When switching from State B to C, make sure pilot is at 6V for at least 500ms
                                                                             // Fixes https://github.com/dingo35/SmartEVSE-3.5/issues/40
-            if (DiodeCheck == 1 && ErrorFlags == NO_ERROR && ChargeDelay == 0 && AccessStatus == ON) {
+            if (DiodeCheck == 1 && ErrorFlags == NO_ERROR && ChargeDelay == 0 && AccessStatus == ON
+#if SMART_EVSE_IDLE_POWER_SAVE
+                && ApiMainsMeterReadyForCharging()
+#endif
+               ) {
                 if (EVMeter.Type && EVMeter.ResetKwh) {
                     EVMeter.EnergyMeterStart = EVMeter.Energy;              // store kwh measurement at start of charging.
                     EVMeter.EnergyCharged = EVMeter.Energy - EVMeter.EnergyMeterStart; // Calculate Energy

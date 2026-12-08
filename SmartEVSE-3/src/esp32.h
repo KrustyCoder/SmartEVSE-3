@@ -234,6 +234,13 @@ void setOverrideCurrent(uint16_t Current);
 void SetCPDuty(uint32_t DutyCycle);
 #if SMART_EVSE_IDLE_POWER_SAVE
 bool IdlePowerDisplayRequested();
+// Standalone API mains-meter idle management (ESP-MQTT backend).
+bool ApiMainsMeterManaged();
+bool ApiMainsMeterSuspended();
+bool ApiMainsMeterFresh();
+bool ApiMainsMeterReadyForCharging();
+uint32_t ApiMainsMeterSampleToken();
+void ApiMainsMeterSampleReceived(uint32_t token);
 #endif
 uint8_t setItemValue(uint8_t nav, uint16_t val);
 uint16_t getItemValue(uint8_t nav);

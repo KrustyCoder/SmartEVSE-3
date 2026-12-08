@@ -22,13 +22,25 @@ The experimental firmware exposes a read-only `power_saving` object through `GET
   "power_saving": {
     "cpu_frequency_mhz": 160,
     "lcd_sleeping": true,
-    "idle_active": true
+    "idle_active": true,
+    "mains_meter_suspended": true,
+    "mains_meter_fresh": false
   }
 }
 ```
 `cpu_frequency_mhz` is read from the ESP32 CPU clock API, not inferred from the idle request. `lcd_sleeping` reports the LCD driver's commanded sleep state, not measured display current. `idle_active` reports the qualified idle-power request; the actual CPU frequency may differ if a clock transition fails. The display can be asleep independently of this request, for example during charging or while waiting for solar surplus. Polling this endpoint does not reset the LCD backlight timer or change idle eligibility, but frequent network traffic can reduce WiFi power savings.
 
 Example: `curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight}'`.
+
+## API mains meter idle suspension
+
+For standalone chargers (LoadBl=0) using an API mains meter and the default ESP-MQTT backend, with OCPP disabled, a valid unplugged State A suspends the local mains-meter watchdog and unsubscribes only from `/Set/MainsMeter`. Other supported command topics remain subscribed. The local MQTT connection and status publishing remain active. The main loop retries subscription requests that cannot be enqueued and reconstructs the subscription set after reconnect; a subscription request is not a broker acknowledgement.
+
+On vehicle connection, the mains topic is subscribed again, old freshness is invalidated and the normal 11-second watchdog grace window starts. Smart/Solar cannot enter State B or C until a valid new reading arrives; the existing watchdog resumes and stops charging on loss of data. Retained MQTT readings are rejected for this configuration, including on reconnect. A live, non-retained message is assumed to contain a current measurement (the protocol contains no source timestamp). A valid HTTP POST /currents can also establish freshness while connected; HTTP stays available when unplugged, but an unplugged reading cannot authorize the next session. Normal mode retains its existing mains-independent charging behaviour. Load-balanced chargers, OCPP and the alternate Mongoose MQTT backend retain the existing watchdog and do not suspend meter updates.
+
+`mains_meter_suspended` reports the local suspension decision, not a broker subscription acknowledgement. `mains_meter_fresh` means a valid sample accepted in the current active generation within the communication timeout, and is false when suspended or this optimization is not applicable. A genuine communication fault is not cleared by the grace timer; valid data is required. The CPU target stays at 160 MHz.
+
+Bench tests: verify topic unsubscribe/resubscribe at broker, plug-in without a sample (contactors stay open in Smart/Solar), retained-only and invalid readings (no charge), valid live sample (normal start), unplug/replug, loss of readings during charging (normal watchdog stop), reconnect and mode changes. Check HTTP fallback, load balancing, ordinary control topics and solar-wait operation. Monitor the API fields and actual mains data traffic.
 
 ## Display and LED idle behaviour
 
