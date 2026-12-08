@@ -102,8 +102,11 @@ void st7565_command(unsigned char data) {
     }
 }
 
+static void GLCD_initHardware();
 #if SMART_EVSE_IDLE_POWER_SAVE
 static std::atomic<bool> lcdSleeping{false};
+static std::atomic<bool> lcdNeedsReinit{false};
+static std::atomic<uint32_t> lcdReinitRequestedAt{0};
 
 bool GLCD_IsSleeping() {
     return lcdSleeping.load();
@@ -118,8 +121,17 @@ void GLCD_SetSleep(bool sleep) {
         st7565_command(0xAE); // display OFF
         st7565_command(0xA5); // all points ON => power saver
     } else {
-        st7565_command(0xA4); // cancel all points ON / exit power saver
-        st7565_command(0xAF); // display ON
+        // Contactor switching may have garbled the controller while asleep.
+        // Defer the existing 200 ms settling interval rather than blocking
+        // the EVSE task on a button press during charging.
+        if (lcdNeedsReinit.load()) {
+            if (uint32_t(millis() - lcdReinitRequestedAt.load()) < 200) return;
+            lcdNeedsReinit.store(false);
+            GLCD_initHardware();
+        } else {
+            st7565_command(0xA4); // cancel all points ON / exit power saver
+            st7565_command(0xAF); // display ON
+        }
         lcdSleeping.store(false);
     }
 }
@@ -724,8 +736,9 @@ void GLCD(void) {
             GLCD_print_buf2(4, (const char *) "DENIED");
 #endif
         } else if (State == STATE_C) {                                          // STATE C
-            
+#if !SMART_EVSE_IDLE_POWER_SAVE
             BacklightTimer = BACKLIGHT;
+#endif
             
             if (GridRelayOpen)
                 GLCD_print_buf2(2, (const char *) "LIMITED");
@@ -871,7 +884,9 @@ void GLCD(void) {
         }
 */
         if (State == STATE_C) {
+#if !SMART_EVSE_IDLE_POWER_SAVE
             BacklightTimer = BACKLIGHT;
+#endif
 
             energy_ev += 3;                                                     // animate energy flow to EV
             if (energy_ev > 89) energy_ev = 74;
@@ -1563,11 +1578,19 @@ void GLCDMenu(uint8_t Buttons) {
 
 void GLCD_init(void) {
 #if SMART_EVSE_IDLE_POWER_SAVE
-    // A sleeping display retains its RAM and settings. The button/EVSE task
-    // restores it before normal UI work; don't reset it from another task.
-    if (GLCD_IsSleeping()) return;
+    // Preserve the existing contactor-transient recovery, but defer the
+    // reset until the display is actually requested again.
+    if (GLCD_IsSleeping()) {
+        lcdReinitRequestedAt.store(millis());
+        lcdNeedsReinit.store(true);
+        return;
+    }
 #endif
     delay(200);                                                                 // transients on the line could have garbled the LCD, wait 200ms then re-init.
+    GLCD_initHardware();
+}
+
+static void GLCD_initHardware() {
     _A0_0;                                                                      // A0=0
     _RSTB_0;                                                                    // Reset GLCD module
     delayMicroseconds(4);

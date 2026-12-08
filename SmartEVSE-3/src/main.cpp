@@ -518,7 +518,9 @@ void setMode(uint8_t NewMode) {
         MaxSumMainsTimer = 0;
     }
     setChargeDelay(0);                                                          // Clear any Chargedelay
+#if !SMART_EVSE_IDLE_POWER_SAVE
     BacklightTimer = BACKLIGHT;                                                 // Backlight ON
+#endif
     if (Mode != NewMode) NodeNewMode = NewMode + 1;
     Mode = NewMode;    
 
@@ -725,7 +727,9 @@ void setState(uint8_t NewState) { //c
     lastMqttUpdate = 10;
 #endif
 
+#if !SMART_EVSE_IDLE_POWER_SAVE
     BacklightTimer = BACKLIGHT;                                                 // Backlight ON
+#endif
 }
 
 // make it possible to call setAccess with an int parameter
@@ -2194,7 +2198,7 @@ static unsigned int LedPwm = 0;                                                /
     // RGB LED
 #if SMART_EVSE_IDLE_POWER_SAVE
     // Never hide any error, a connected vehicle or an active contactor.
-    if (GLCD_IsSleeping() && ErrorFlags == NO_ERROR && State == STATE_A &&
+    if (IdlePowerDisplayRequested() && GLCD_IsSleeping() && ErrorFlags == NO_ERROR && State == STATE_A &&
         pilot == PILOT_12V && BacklightTimer == 0 &&
         digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW) {
         ledcWrite(RED_CHANNEL, 0);
@@ -2339,19 +2343,20 @@ static unsigned int LedPwm = 0;                                                /
 #if SMART_EVSE_IDLE_POWER_SAVE
 // Called by the existing LCD/button task, never by the main loop or an ISR.
 static void UpdateIdleDisplay() {
-    // Re-check live conditions instead of relying solely on the 100 ms
-    // cross-task idle request. A locked LCD can wake but cannot enter menus.
-    const bool maySleep = IdlePowerDisplayRequested() &&
-        LoadBl == 0 && !OcppMode && State == STATE_A &&
-        pilot == PILOT_12V && !PilotDisconnected && !CPDutyOverride &&
-        digitalRead(PIN_CPOFF) == LOW &&
-        digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW &&
-        ErrorFlags == NO_ERROR && LCDNav == 0 && ButtonState == 0x07 &&
+    // Display sleep is independent of CPU/network idle. Normal plug-in,
+    // charging and phase switching do not wake the display. LESS_6A means
+    // waiting for available power, not a fault requiring a lit display.
+    // Preserve the existing OCPP, modem, menu and CP override indications.
+    const bool maySleep = !OcppMode && !CPDutyOverride &&
+        !(ErrorFlags & ~LESS_6A) && LCDNav == 0 && ButtonState == 0x07 &&
+        State != STATE_MODEM_REQUEST && State != STATE_MODEM_WAIT &&
+        State != STATE_MODEM_DONE && State != STATE_MODEM_DENIED &&
         BacklightTimer == 0 && BacklightSet == 0;
     if (maySleep && !GLCD_IsSleeping()) {
         GLCD_SetSleep(true);
     } else if (!maySleep && GLCD_IsSleeping()) {
         GLCD_SetSleep(false);
+        if (GLCD_IsSleeping()) return; // deferred reset has not settled yet
         BacklightTimer = BACKLIGHT;
         LCDTimer = 0;
         _GLCD; // refresh immediately, including any new fault
@@ -2399,7 +2404,11 @@ void Timer10ms_singlerun(void) {
         if ((ErrorFlags & RCM_TRIPPED) && (RCMFAULT == LOW || RCmon == 0)) {
             clearErrorFlags(RCM_TRIPPED);         // Clear RCM error bit
         }
+#if SMART_EVSE_IDLE_POWER_SAVE
+        if (!LCDlock && !GLCD_IsSleeping()) GLCDMenu(ButtonState);
+#else
         if (!LCDlock) GLCDMenu(ButtonState);    // LCD is unlocked, enter menu
+#endif
     }
 
     // Update/Show Helpmenu
@@ -2413,17 +2422,7 @@ void Timer10ms_singlerun(void) {
     // Check the external switch and RCM sensor
     ExtSwitch.CheckSwitch();
     // sample the Pilot line
-#if SMART_EVSE_IDLE_POWER_SAVE
-    const uint8_t previousPilot = pilot;
-#endif
     pilot = Pilot();
-#if SMART_EVSE_IDLE_POWER_SAVE
-    // Wake even when MQTT has denied charging and the EVSE stays in State A.
-    // Any departure from a valid unplugged pilot is a reason to show status.
-    if (previousPilot == PILOT_12V && pilot != PILOT_12V && !PilotDisconnected) {
-        BacklightTimer = BACKLIGHT;
-    }
-#endif
 
     // ############### EVSE State A #################
 
