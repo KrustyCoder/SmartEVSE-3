@@ -5,6 +5,7 @@
 #include "modbus.h"
 #include "memory.h"  //for memcpy
 #include <time.h>
+#include <atomic>
 
 #define EXT extern
 #define _GLCD GLCD()
@@ -610,6 +611,49 @@ void setPilot(bool On) {
 }
 
 
+// Local RS485 EV meter in this installation is supplied by contactor 1.
+// Track the commanded output, including the controlled stop in STATE_C1.
+static constexpr uint32_t EV_METER_STARTUP_MS = 5000;
+static std::atomic<bool> Contactor1CommandedOn{false};
+static std::atomic<uint32_t> EVMeterPowerOnTime{0};
+
+static bool IsRS485EVMeter(uint8_t type) {
+    return type && type != EM_API && type != EM_HOMEWIZARD;
+}
+
+static bool LocalEVMeterUsesContactor() {
+    // Slave meters are polled by their master, not by this local scheduler.
+    return LoadBl < 2 && IsRS485EVMeter(EVMeter.Type);
+}
+
+static bool EVMeterReady() {
+    return Contactor1CommandedOn.load() &&
+           (uint32_t)(millis() - EVMeterPowerOnTime.load()) >= EV_METER_STARTUP_MS;
+}
+
+static bool CanPollEVMeter(uint8_t node) {
+    return IsRS485EVMeter(Node[node].EVMeter) &&
+           (node != 0 || EVMeterReady());
+}
+
+static void SetContactor1(bool on) {
+    if (on) {
+        const bool wasOn = Contactor1CommandedOn.load();
+        CONTACTOR1_ON;
+        if (!wasOn) {
+            EVMeterPowerOnTime.store(millis());
+            // Start a fresh communication window, but never clear a real fault.
+            if (LocalEVMeterUsesContactor() && !(ErrorFlags & EV_NOCOMM))
+                EVMeter.setTimeout(COMM_EVTIMEOUT);
+            Contactor1CommandedOn.store(true);
+        }
+    } else {
+        Contactor1CommandedOn.store(false);
+        CONTACTOR1_OFF;
+    }
+}
+
+
 void setState(uint8_t NewState) { //c
     if (State != NewState) {
         char Str[50];
@@ -629,7 +673,7 @@ void setState(uint8_t NewState) { //c
             }
             // fall through
         case STATE_A:                                                           // State A1
-            CONTACTOR1_OFF;
+            SetContactor1(false);
             CONTACTOR2_OFF;
             SetCPDuty(1024);                                                    // PWM off,  channel 0, duty cycle 100%
             timerAlarmWrite(timerA, PWM_100, true);                             // Alarm every 1ms, auto reload
@@ -656,7 +700,7 @@ void setState(uint8_t NewState) { //c
             PILOT_DISCONNECTED;                                                 // CP 0V = STATE E
             DisconnectTimeCounter = -1;                                         // Disable Disconnect timer. Car is connected
             SetCPDuty(1024); //TODO try 0 to emulate STATE_E
-            CONTACTOR1_OFF;
+            SetContactor1(false);
             CONTACTOR2_OFF;
             break;
         case STATE_MODEM_WAIT:
@@ -677,7 +721,7 @@ void setState(uint8_t NewState) { //c
             PILOT_CONNECTED;
             DisconnectTimeCounter = -1;                                         // Disable Disconnect timer. Car is connected
 #endif
-            CONTACTOR1_OFF;
+            SetContactor1(false);
             CONTACTOR2_OFF;
             timerAlarmWrite(timerA, PWM_95, false);                             // Enable Timer alarm, set to diode test (95%)
             break;
@@ -693,7 +737,7 @@ void setState(uint8_t NewState) { //c
                 Nr_Of_Phases_Charging = 3;                                      // Set phases charging to three phase charging
             }
 
-            CONTACTOR1_ON;            
+            SetContactor1(true);
             if (!Force_Single_Phase_Charging()) {                               // Force_Single_Phase_Charging will check Nr_Of_Phases_Charging when the Contact2 menu option is set to 'AUTO' 
                 CONTACTOR2_ON;                                                  // Contactor2 ON
                 Nr_Of_Phases_Charging = 3;
@@ -1445,12 +1489,16 @@ void Timer1S_singlerun(void) {
         MainsMeter.setTimeout(COMM_TIMEOUT);
 
     if (EVMeter.Type) {
-        if ( EVMeter.Timeout == 0 && !(ErrorFlags & EV_NOCOMM) && Mode != MODE_NORMAL) {
-            setErrorFlags(EV_NOCOMM);
-            setStatePowerUnavailable();
-            _LOG_W("Error, EV Meter communication error!\n");
-        } else {
-            if (EVMeter.Timeout) EVMeter.Timeout--;
+        // A downstream meter cannot respond while contactor 1 is off or booting.
+        // Suspend only this watchdog; keep a previously raised error latched.
+        if (!LocalEVMeterUsesContactor() || EVMeterReady()) {
+            if (EVMeter.Timeout == 0 && !(ErrorFlags & EV_NOCOMM) && Mode != MODE_NORMAL) {
+                setErrorFlags(EV_NOCOMM);
+                setStatePowerUnavailable();
+                _LOG_W("Error, EV Meter communication error!\n");
+            } else {
+                if (EVMeter.Timeout) EVMeter.Timeout--;
+            }
         }
     } else
         EVMeter.setTimeout(COMM_EVTIMEOUT);
@@ -1996,7 +2044,7 @@ void ModbusRequestLoop() {
                 // fall through
             case 4:                                                         // EV kWh meter, Energy measurement (total charged kWh)
                 // Request Energy if EV meter is configured
-                if (Node[PollEVNode].EVMeter && Node[PollEVNode].EVMeter != EM_API && Node[PollEVNode].EVMeter != EM_HOMEWIZARD) {
+                if (CanPollEVMeter(PollEVNode)) {
                     _LOG_D("ModbusRequest %u: Request Energy Node %u\n", ModbusRequest, PollEVNode);
                     requestEnergyMeasurement(Node[PollEVNode].EVMeter, Node[PollEVNode].EVAddress, 0);
                     break;
@@ -2005,7 +2053,7 @@ void ModbusRequestLoop() {
                 // fall through
             case 5:                                                         // EV kWh meter, Power measurement (momentary power in Watt)
                 // Request Power if EV meter is configured
-                if (Node[PollEVNode].EVMeter && Node[PollEVNode].EVMeter != EM_API && Node[PollEVNode].EVMeter != EM_HOMEWIZARD) {
+                if (CanPollEVMeter(PollEVNode)) {
                     updated = 1;
                     switch(EVMeter.Type) {
                         //these meters all have their power measured via receiveCurrentMeasurement already
@@ -2080,7 +2128,7 @@ void ModbusRequestLoop() {
                 // fall through
             case 20:                                                         // EV kWh meter, Current measurement
                 // Request Current if EV meter is configured
-                if (Node[PollEVNode].EVMeter && Node[PollEVNode].EVMeter != EM_API && Node[PollEVNode].EVMeter != EM_HOMEWIZARD) {
+                if (CanPollEVMeter(PollEVNode)) {
                     _LOG_D("ModbusRequest %u: Request EVMeter Current Measurement Node %u\n", ModbusRequest, PollEVNode);
                     requestCurrentMeasurement(Node[PollEVNode].EVMeter, Node[PollEVNode].EVAddress);
                     break;
