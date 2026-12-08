@@ -24,6 +24,7 @@ char RequiredEVCCID[32] = "";                                               // R
 #include <WiFi.h>
 #if SMART_EVSE_IDLE_POWER_SAVE
 #include <esp_wifi.h>
+#include <atomic>
 #include "esp32-hal-cpu.h"
 #include "idle_power.h"
 #endif
@@ -3413,6 +3414,14 @@ static void homewizard_task(void *parameter) {
 }
 
 #if SMART_EVSE_IDLE_POWER_SAVE
+// Publish the idle decision across tasks; only the LCD/button task writes
+// display sleep commands. It also checks live pilot, button and fault state.
+static std::atomic<bool> idleDisplayRequested{false};
+
+bool IdlePowerDisplayRequested() {
+    return idleDisplayRequested.load();
+}
+
 // Run only in the main loop, not in an ISR or the control-pilot task.
 // Keep all EVSE tasks, networking and peripherals running. No light/deep sleep.
 static void idlePowerLoop() {
@@ -3432,10 +3441,12 @@ static void idlePowerLoop() {
         digitalRead(PIN_CPOFF) == LOW &&
         digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW &&
         ErrorFlags == NO_ERROR && BacklightTimer == 0 &&
+        LCDNav == 0 && ButtonState == 0x07 &&
         !shouldReboot && !Update.isRunning() &&
         wifiMode != WIFI_AP && wifiMode != WIFI_AP_STA;
 
     const bool save = gate.update(now, eligible);
+    idleDisplayRequested.store(save);
     if (!save) {
         if (idle) {
             // Restore the original CPU setting, not a hard-coded frequency.

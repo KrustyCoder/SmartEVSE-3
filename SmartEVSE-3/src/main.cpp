@@ -2192,6 +2192,17 @@ static uint8_t LedCount = 0;                                                   /
 static unsigned int LedPwm = 0;                                                // PWM value 0-255
 
     // RGB LED
+#if SMART_EVSE_IDLE_POWER_SAVE
+    // Never hide any error, a connected vehicle or an active contactor.
+    if (GLCD_IsSleeping() && ErrorFlags == NO_ERROR && State == STATE_A &&
+        pilot == PILOT_12V && BacklightTimer == 0 &&
+        digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW) {
+        ledcWrite(RED_CHANNEL, 0);
+        ledcWrite(GREEN_CHANNEL, 0);
+        ledcWrite(BLUE_CHANNEL, 0);
+        return;
+    }
+#endif
     if (ErrorFlags & (RCM_TRIPPED | CT_NOCOMM | EV_NOCOMM | CIRCUIT_NOCOMM | TEMP_HIGH) ) {
             LedCount += 20;                                                 // Very rapid flashing, RCD tripped or no Serial Communication.
             if (LedCount > 128) LedPwm = ERROR_LED_BRIGHTNESS;              // Red LED 50% of time on, full brightness
@@ -2325,6 +2336,29 @@ static unsigned int LedPwm = 0;                                                /
 }
 
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+// Called by the existing LCD/button task, never by the main loop or an ISR.
+static void UpdateIdleDisplay() {
+    // Re-check live conditions instead of relying solely on the 100 ms
+    // cross-task idle request. A locked LCD can wake but cannot enter menus.
+    const bool maySleep = IdlePowerDisplayRequested() &&
+        LoadBl == 0 && !OcppMode && State == STATE_A &&
+        pilot == PILOT_12V && !PilotDisconnected && !CPDutyOverride &&
+        digitalRead(PIN_CPOFF) == LOW &&
+        digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW &&
+        ErrorFlags == NO_ERROR && LCDNav == 0 && ButtonState == 0x07 &&
+        BacklightTimer == 0 && BacklightSet == 0;
+    if (maySleep && !GLCD_IsSleeping()) {
+        GLCD_SetSleep(true);
+    } else if (!maySleep && GLCD_IsSleeping()) {
+        GLCD_SetSleep(false);
+        BacklightTimer = BACKLIGHT;
+        LCDTimer = 0;
+        _GLCD; // refresh immediately, including any new fault
+    }
+}
+#endif
+
 void Timer10ms_singlerun(void) {
     static uint8_t DiodeCheck = 0;
     static uint16_t StateTimer = 0;                                                 // When switching from State B to C, make sure pilot is at 6v for 100ms
@@ -2354,6 +2388,10 @@ void Timer10ms_singlerun(void) {
 // Reads buttons, and updates the LCD.
     static uint16_t old_sec = 0;
     getButtonState();
+#if SMART_EVSE_IDLE_POWER_SAVE
+    if (ButtonState != 0x07) BacklightTimer = BACKLIGHT;
+    UpdateIdleDisplay();
+#endif
 
     // When one or more button(s) are pressed, we call GLCDMenu
     if (((ButtonState != 0x07) || (ButtonState != OldButtonState)) ) {
@@ -2375,7 +2413,17 @@ void Timer10ms_singlerun(void) {
     // Check the external switch and RCM sensor
     ExtSwitch.CheckSwitch();
     // sample the Pilot line
+#if SMART_EVSE_IDLE_POWER_SAVE
+    const uint8_t previousPilot = pilot;
+#endif
     pilot = Pilot();
+#if SMART_EVSE_IDLE_POWER_SAVE
+    // Wake even when MQTT has denied charging and the EVSE stays in State A.
+    // Any departure from a valid unplugged pilot is a reason to show status.
+    if (previousPilot == PILOT_12V && pilot != PILOT_12V && !PilotDisconnected) {
+        BacklightTimer = BACKLIGHT;
+    }
+#endif
 
     // ############### EVSE State A #################
 

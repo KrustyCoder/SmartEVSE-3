@@ -34,6 +34,9 @@
 #include "font.cpp"
 #include "font2.cpp"
 #include <MicroOcpp.h>
+#if SMART_EVSE_IDLE_POWER_SAVE
+#include <atomic>
+#endif
 
 const unsigned char LCD_Flow [] = {
 0x00, 0x00, 0x98, 0xCC, 0x66, 0x22, 0x22, 0x22, 0xF2, 0xAA, 0x26, 0x2A, 0xF2, 0x22, 0x22, 0x22, 
@@ -98,6 +101,29 @@ void st7565_command(unsigned char data) {
         SPI.transfer(data);
     }
 }
+
+#if SMART_EVSE_IDLE_POWER_SAVE
+static std::atomic<bool> lcdSleeping{false};
+
+bool GLCD_IsSleeping() {
+    return lcdSleeping.load();
+}
+
+// ST7565 power saver: display OFF followed by all points ON.
+// Normal initialization leaves the static indicator disabled.
+void GLCD_SetSleep(bool sleep) {
+    if (sleep == lcdSleeping.load()) return;
+    if (sleep) {
+        lcdSleeping.store(true);
+        st7565_command(0xAE); // display OFF
+        st7565_command(0xA5); // all points ON => power saver
+    } else {
+        st7565_command(0xA4); // cancel all points ON / exit power saver
+        st7565_command(0xAF); // display ON
+        lcdSleeping.store(false);
+    }
+}
+#endif
 
 void st7565_data(unsigned char data) {
     _A0_1;
@@ -416,6 +442,9 @@ unsigned char MenuNavCharArray(unsigned char Buttons, unsigned char Value, unsig
 // uses buffer
 void GLCDHelp(void)                                                             // Display/Scroll helptext on LCD 
 {
+#if SMART_EVSE_IDLE_POWER_SAVE
+  if (GLCD_IsSleeping()) return;
+#endif
   if (ScrollTimer + 5000 < millis()) {
     unsigned int x = strlen(MenuStr[LCDNav].Desc);
     GLCD_print_buf2_left(MenuStr[LCDNav].Desc + LCDpos);
@@ -467,6 +496,9 @@ void printStartingTime(char *Str) {
 
 // called once a second
 void GLCD(void) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    if (GLCD_IsSleeping()) return;
+#endif
     unsigned char x;
     unsigned int seconds, minutes;
     static unsigned char energy_mains = 20; // X position
@@ -1530,6 +1562,11 @@ void GLCDMenu(uint8_t Buttons) {
 
 
 void GLCD_init(void) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    // A sleeping display retains its RAM and settings. The button/EVSE task
+    // restores it before normal UI work; don't reset it from another task.
+    if (GLCD_IsSleeping()) return;
+#endif
     delay(200);                                                                 // transients on the line could have garbled the LCD, wait 200ms then re-init.
     _A0_0;                                                                      // A0=0
     _RSTB_0;                                                                    // Reset GLCD module

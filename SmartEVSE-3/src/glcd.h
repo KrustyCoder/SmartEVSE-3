@@ -37,6 +37,10 @@ extern void GLCDHelp(void);
 extern void GLCD(void);
 extern void GLCDMenu(unsigned char Buttons);
 extern void GLCD_init(void);
+#if SMART_EVSE_IDLE_POWER_SAVE
+bool GLCD_IsSleeping();
+void GLCD_SetSleep(bool sleep);
+#endif
 extern bool GridRelayOpen;
 // BMP rendered by createImageFromGLCDBuffer()
 // 1-bit monochrome BMP, 62-byte header + pixel data.
