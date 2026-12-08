@@ -1,0 +1,12 @@
+.git
+.github
+**/.pio
+**/.vscode
+**/.idea
+**/__pycache__
+**/cmake-build-*
+**/pack.tmp
+**/packed_fs.c
+**/.DS_Store
+SmartEVSE-3/distribution
+dist

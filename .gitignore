@@ -11,3 +11,6 @@ sdkconfig.*
 .DS_Store
 */.DS_Store
 .idea
+
+# Docker firmware exports
+/dist/
