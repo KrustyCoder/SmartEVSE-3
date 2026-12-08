@@ -1188,9 +1188,7 @@ void validate_settings(void) {
     if (LoadBl > 1) {
         if (EVMeter.Type && EVMeter.Type != EM_API && EVMeter.Type != EM_HOMEWIZARD) MBserver.registerWorker(EVMeter.Address, ANY_FUNCTION_CODE, &MBEVMeterResponse);
     }
-    MainsMeter.setTimeout(COMM_TIMEOUT);
-    EVMeter.setTimeout(COMM_TIMEOUT);                                             // Short Delay, to clear the error message for ~10 seconds.
-    CircuitMeter.setTimeout(COMM_CIRCTIMEOUT);
+    // Communication timers belong to measurement reception/boot, not settings saves.
 }
 
 
@@ -1309,6 +1307,7 @@ void read_settings() {
 #if SMART_EVSE_IDLE_POWER_SAVE
         RS485IdleSave = preferences.getUChar("RS485IdleSave", 0) == 1;
 #endif
+        ContactorPoweredEVMeter = preferences.getUChar("EVContactor", 1) == 1;
         MainsMeter.Type = preferences.getUChar("MainsMeter", MAINS_METER);
         MainsMeter.Address = preferences.getUChar("MainsMAddress",MAINS_METER_ADDRESS);
         strncpy(MainsMeter.DeviceHostName, preferences.getString("MainsHostName", "").c_str(), sizeof(MainsMeter.DeviceHostName));
@@ -1397,6 +1396,7 @@ void write_settings(void) {
 #if SMART_EVSE_IDLE_POWER_SAVE
     PREFS_PUT_UCHAR_IF_CHANGED("RS485IdleSave", RS485IdleSave);
 #endif
+    PREFS_PUT_UCHAR_IF_CHANGED("EVContactor", ContactorPoweredEVMeter);
     PREFS_PUT_UCHAR_IF_CHANGED("MainsMeter", MainsMeter.Type);
     PREFS_PUT_UCHAR_IF_CHANGED("MainsMAddress", MainsMeter.Address);
     PREFS_PUT_STRING_IF_CHANGED("MainsHostName", MainsMeter.DeviceHostName);
@@ -1621,9 +1621,9 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         // Avoids ~3 KB heap churn every few seconds when the web statuspage polls.
 #if SMART_EVSE_IDLE_POWER_SAVE
         // Reserve additional space for the power-saving status fields.
-        static DynamicJsonDocument doc(3392);
+        static DynamicJsonDocument doc(4096);
 #else
-        static DynamicJsonDocument doc(3072); // https://arduinojson.org/v6/assistant/
+        static DynamicJsonDocument doc(4096);
 #endif
         doc.clear();
         doc["version"] = String(VERSION);
@@ -1703,6 +1703,8 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["settings"]["solar_stop_time"] = StopTime;
         doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
         doc["settings"]["mains_meter"] = EMConfig[MainsMeter.Type].Desc;
+        doc["settings"]["ev_meter_contactor_powered"] = ContactorPoweredEVMeter;
+        doc["evse"]["essential_tasks_ready"] = EssentialTasksReady();
 #if SMART_EVSE_IDLE_POWER_SAVE
         doc["settings"]["rs485_idle_save"] = RS485IdleSave;
 #endif
@@ -1843,6 +1845,10 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["color"]["custom"]["G"] = ColorCustom[1];
         doc["color"]["custom"]["B"] = ColorCustom[2];
 
+        if (doc.overflowed()) {
+            mg_http_reply(c, 503, "Content-Type: application/json\r\n", "{\"error\":\"settings response capacity exceeded\"}\n");
+            return true;
+        }
         mg_printf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
                      "Transfer-Encoding: chunked\r\n\r\n");
         { MgChunkPrint out(c); serializeJson(doc, out); }
@@ -1856,7 +1862,7 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
 #if SMART_EVSE_IDLE_POWER_SAVE
         if (request->hasParam("rs485_idle_save")) {
             const String value = request->getParam("rs485_idle_save")->value();
-            if ((value == "0" || value == "1") && State == STATE_A && pilot == PILOT_12V && LoadBl == 0 && !OcppMode) {
+            if ((value == "0" || value == "1") && CanChangeIdleSettings() && LoadBl == 0 && !OcppMode) {
                 RS485IdleSave = value == "1";
                 shadowPrefs.markUChar("RS485IdleSave", &RS485IdleSave);
                 doc["rs485_idle_save"] = RS485IdleSave;
@@ -1865,6 +1871,19 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
             }
         }
 #endif
+        if (request->hasParam("ev_meter_contactor_powered")) {
+            const String value = request->getParam("ev_meter_contactor_powered")->value();
+            if ((value == "0" || value == "1") && CanChangeIdleSettings() && LoadBl < 2) {
+                ContactorPoweredEVMeter = value == "1";
+                shadowPrefs.markUChar("EVContactor", &ContactorPoweredEVMeter);
+                doc["ev_meter_contactor_powered"] = ContactorPoweredEVMeter;
+            } else doc["ev_meter_contactor_powered"] = "Change only while unplugged (0 or 1)";
+        }
+        if (request->hasParam("ack_ev_meter_fault")) {
+            const bool accepted = request->getParam("ack_ev_meter_fault")->value() == "1" &&
+                RequestEVMeterFaultAcknowledgment();
+            doc["ack_ev_meter_fault"] = accepted;
+        }
         if(request->hasParam("backlight")) {
             int backlight = request->getParam("backlight")->value().toInt();
             BacklightTimer = backlight * BACKLIGHT;
@@ -2015,9 +2034,13 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         }
 
         if(request->hasParam("enable_C2")) {
-            EnableC2 = (EnableC2_t) request->getParam("enable_C2")->value().toInt();
-            shadowPrefs.markUShort("EnableC2", &EnableC2);
-            doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
+            const String value = request->getParam("enable_C2")->value();
+            if (value.length() == 1 && value[0] >= '0' && value[0] <= '4' &&
+                !(LoadBl >= 2 && value[0] == '4')) {
+                EnableC2 = (EnableC2_t)(value[0] - '0');
+                shadowPrefs.markUShort("EnableC2", &EnableC2);
+                doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
+            } else doc["settings"]["enable_C2"] = "Value not allowed";
         }
 
         if(request->hasParam("stop_timer")) {
@@ -3314,6 +3337,9 @@ void setup() {
     // Read all settings from non volatile memory; MQTTprefix will be overwritten if stored in NVS
     read_settings();                                                            // initialize with default data when starting for the first time
     validate_settings();
+    MainsMeter.setTimeout(COMM_TIMEOUT);
+    EVMeter.setTimeout(COMM_EVTIMEOUT);
+    CircuitMeter.setTimeout(COMM_CIRCTIMEOUT);
 #if SMART_EVSE_IDLE_POWER_SAVE
     // Select WiFi station mode for this boot if Ethernet was put to sleep.
     // Keep an explicitly requested provisioning portal available.
@@ -3342,7 +3368,7 @@ void setup() {
  
 
     // Create Task EVSEStates, that handles changes in the CP signal
-    xTaskCreate(
+    const BaseType_t stateTask = xTaskCreate(
         Timer10ms,      // Function that should be called
         "Timer10ms",    // Name of the task (for debugging)
         4096,           // Stack size (bytes)                              // printf needs atleast 1kb
@@ -3353,7 +3379,7 @@ void setup() {
 
 
     // Create Task 100ms Timer
-    xTaskCreate(
+    const BaseType_t timer100Task = xTaskCreate(
         Timer100ms,     // Function that should be called
         "Timer100ms",   // Name of the task (for debugging)
         4608,           // Stack size (bytes)
@@ -3363,7 +3389,7 @@ void setup() {
     );
 
     // Create Task Second Timer (1000ms)
-    xTaskCreate(
+    const BaseType_t timer1STask = xTaskCreate(
         Timer1S,        // Function that should be called
         "Timer1S",      // Name of the task (for debugging)
         4096,           // Stack size (bytes)                              
@@ -3372,6 +3398,10 @@ void setup() {
         NULL            // Task handle
     );
 
+    SetEssentialTasksReady(stateTask == pdPASS && timer100Task == pdPASS && timer1STask == pdPASS);
+    if (!EssentialTasksReady()) {
+        _LOG_W("Essential EVSE task startup failed; charging inhibited\n");
+    }
     WiFiSetup();
 
     Nr_Of_Phases_Charging = Force_Single_Phase_Charging() ? 1 : 3;              // to prevent unnecessary switching after boot
@@ -3565,8 +3595,7 @@ static void idlePowerLoop() {
     const wifi_mode_t wifiMode = WiFi.getMode();
     const bool eligible = LoadBl == 0 && !OcppMode &&
         State == STATE_A && pilot == PILOT_12V && !CPDutyOverride &&
-        digitalRead(PIN_CPOFF) == LOW &&
-        digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW &&
+        PilotCommandedEnabled() && ContactorsCommandedOpen() && EssentialTasksReady() &&
         ErrorFlags == NO_ERROR && BacklightTimer == 0 &&
         LCDNav == 0 && ButtonState == 0x07 &&
         !shouldReboot && !Update.isRunning() &&
@@ -3643,12 +3672,12 @@ void loop() {
 
          // a reboot is requested, but we kindly wait until EV is not charging
         static uint8_t RebootDelay = 5;      
-        if (shouldReboot && State != STATE_C) {                                 //slaves in STATE_C continue charging when Master reboots
+        if (shouldReboot && ContactorsCommandedOpen() && State != STATE_C && State != STATE_C1) {                                 //slaves in STATE_C continue charging when Master reboots
             if (RebootDelay-- == 0) {                                           //give user some time to read any message on the webserver
                 shadowPrefs.loop(true);                                         //force write of pending NVS keys
                 ESP.restart();                                                  //use non-blocking code so network_loop() keeps working.
             }
-        }
+        } else RebootDelay = 5;
 
         // TODO move this to a once a minute loop?
         if (DelayedStartTime.epoch2 && LocalTimeSet) {

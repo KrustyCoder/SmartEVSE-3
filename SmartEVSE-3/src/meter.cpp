@@ -387,7 +387,12 @@ signed int Meter::receivePowerMeasurement(uint8_t *buf) {
 
 void Meter::UpdateEnergies() {
     Energy = Import_active_energy - Export_active_energy;
-    if (ResetKwh == 2) EnergyMeterStart = Energy;                               // At powerup, set Energy to kwh meter value
+    if (ResetKwh == 3) {
+        EnergyMeterStart = Energy;
+        EnergyCharged = 0;
+        ResetKwh = 0;
+    }
+    if (ResetKwh == 2) EnergyMeterStart = Energy;
     EnergyCharged = Energy - EnergyMeterStart;                                  // Calculate Energy
 #if MODEM
     RecomputeSoC();

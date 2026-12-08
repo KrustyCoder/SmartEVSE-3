@@ -284,6 +284,7 @@
           </div>
           <div class="fields">
             <label class="switch" title="Lock buttons on LCD screen"><input type="checkbox" id="chk-lcdlock"><span class="track"><span class="knob"></span></span> LCD lock</label>
+            <label class="switch hidden" id="sw-ev-meter-power" title="Enable only if the local RS485 EV meter is powered downstream of contactor 1. Off polls an independently powered EV meter normally. Change while unplugged."><input type="checkbox" id="chk-ev-meter-power"><span class="track"><span class="knob"></span></span> Contactor-powered EV meter</label>
             <label class="switch hidden" id="sw-rs485-idle" title="On: RS485 mains or circuit meter wakes on vehicle connection; with API/HomeWizard meters, RS485 wakes when contactor 1 closes. Off: normal polling. Standalone only, OCPP off. Change while unplugged."><input type="checkbox" id="chk-rs485-idle" aria-describedby="hint-rs485-idle"><span class="track"><span class="knob"></span></span> RS485 idle power saving</label>
             <small class="hidden" id="hint-rs485-idle">Wired mains/circuit meters wake on plug-in; network meters only need RS485 when charging. Off restores normal polling. Change while unplugged.</small>
             <label class="switch hidden" id="sw-cablelock" title="Lock cable with actuator on EVSE side">
@@ -502,6 +503,9 @@ function render() {
   $("sol-import").value = st.solar_max_import;
   $("sol-stop").value = st.solar_stop_time;
   $("chk-lcdlock").checked = st.lcdlock === 1;
+  $("sw-ev-meter-power").classList.toggle("hidden", st.ev_meter_contactor_powered === undefined);
+  $("chk-ev-meter-power").checked = st.ev_meter_contactor_powered === 1;
+  $("chk-ev-meter-power").disabled = !!d.car_connected || ev.loadbl >= 2;
   $("sw-rs485-idle").classList.toggle("hidden", st.rs485_idle_save === undefined);
   $("hint-rs485-idle").classList.toggle("hidden", st.rs485_idle_save === undefined);
   $("chk-rs485-idle").checked = st.rs485_idle_save === 1;
@@ -578,6 +582,7 @@ $("sol-start").onchange = (e) => postSettings(new URLSearchParams({ solar_start_
 $("sol-import").onchange = (e) => postSettings(new URLSearchParams({ solar_max_import: e.target.value }));
 $("sol-stop").onchange = (e) => postSettings(new URLSearchParams({ stop_timer: e.target.value }));
 $("chk-lcdlock").onchange = (e) => postSettings(new URLSearchParams({ lcdlock: e.target.checked ? 1 : 0 }));
+$("chk-ev-meter-power").onchange = (e) => postSettings(new URLSearchParams({ ev_meter_contactor_powered: e.target.checked ? 1 : 0 })).then(() => poll());
 $("chk-rs485-idle").onchange = (e) => postSettings(new URLSearchParams({ rs485_idle_save: e.target.checked ? 1 : 0 })).then(() => poll());
 $("chk-cablelock").onchange = (e) => postSettings(new URLSearchParams({ cablelock: e.target.checked ? 1 : 0 }));
 $("ln-doc").onclick = (e) => {

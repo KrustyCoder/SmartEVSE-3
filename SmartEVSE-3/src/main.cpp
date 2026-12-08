@@ -605,7 +605,15 @@ void setStatePowerUnavailable(void) {
 
 //this replaces old CP_OFF and CP_ON and PILOT_CONNECTED and PILOT_DISCONNECTED macros
 //setPilot(true) switches the PILOT ON (CONNECT), setPilot(false) switches it OFF
+static std::atomic<bool> pilotCommandedEnabled{true};
+static std::atomic<bool> essentialTasksReady{false};
+
+bool PilotCommandedEnabled() { return pilotCommandedEnabled.load(); }
+bool EssentialTasksReady() { return essentialTasksReady.load(); }
+void SetEssentialTasksReady(bool ready) { essentialTasksReady.store(ready); }
+
 void setPilot(bool On) {
+    pilotCommandedEnabled.store(On);
     if (On) {
         digitalWrite(PIN_CPOFF, LOW);
     } else
@@ -617,15 +625,42 @@ void setPilot(bool On) {
 // Track the commanded output, including the controlled stop in STATE_C1.
 static constexpr uint32_t EV_METER_STARTUP_MS = 5000;
 static std::atomic<bool> Contactor1CommandedOn{false};
+static std::atomic<bool> Contactor2CommandedOn{false};
+static std::atomic<bool> evMeterAckRequested{false};
+// Default on preserves this fork's existing downstream-meter configuration.
+uint8_t ContactorPoweredEVMeter = 1;
+
+bool ContactorsCommandedOpen() {
+    return !Contactor1CommandedOn.load() && !Contactor2CommandedOn.load();
+}
+bool CanChangeIdleSettings() {
+    return State == STATE_A && pilot == PILOT_12V && !PilotDisconnected &&
+        !CPDutyOverride && PilotCommandedEnabled() && ContactorsCommandedOpen();
+}
+bool RequestEVMeterFaultAcknowledgment() {
+    if (!CanChangeIdleSettings() || !LocalEVMeterUsesContactor() ||
+        !(ErrorFlags & EV_NOCOMM)) return false;
+    evMeterAckRequested.store(true);
+    return true;
+}
+static void SetContactor2(bool on) {
+    if (on) {
+        Contactor2CommandedOn.store(true);
+        CONTACTOR2_ON;
+    } else {
+        CONTACTOR2_OFF;
+        Contactor2CommandedOn.store(false);
+    }
+}
 static std::atomic<uint32_t> EVMeterPowerOnTime{0};
 
 static bool IsRS485EVMeter(uint8_t type) {
     return type && type != EM_API && type != EM_HOMEWIZARD;
 }
 
-static bool LocalEVMeterUsesContactor() {
+bool LocalEVMeterUsesContactor() {
     // Slave meters are polled by their master, not by this local scheduler.
-    return LoadBl < 2 && IsRS485EVMeter(EVMeter.Type);
+    return ContactorPoweredEVMeter && LoadBl < 2 && IsRS485EVMeter(EVMeter.Type);
 }
 
 static bool EVMeterReady() {
@@ -635,23 +670,26 @@ static bool EVMeterReady() {
 
 static bool CanPollEVMeter(uint8_t node) {
     return IsRS485EVMeter(Node[node].EVMeter) &&
-           (node != 0 || EVMeterReady());
+           (node != 0 || !LocalEVMeterUsesContactor() || EVMeterReady());
 }
 
 static void SetContactor1(bool on) {
     if (on) {
         const bool wasOn = Contactor1CommandedOn.load();
-        CONTACTOR1_ON;
         if (!wasOn) {
             EVMeterPowerOnTime.store(millis());
+            Contactor1CommandedOn.store(true);
+        }
+        CONTACTOR1_ON;
+        if (!wasOn) {
             // Start a fresh communication window, but never clear a real fault.
             if (LocalEVMeterUsesContactor() && !(ErrorFlags & EV_NOCOMM))
                 EVMeter.setTimeout(COMM_EVTIMEOUT);
             Contactor1CommandedOn.store(true);
         }
     } else {
-        Contactor1CommandedOn.store(false);
         CONTACTOR1_OFF;
+        Contactor1CommandedOn.store(false);
     }
 }
 
@@ -681,7 +719,7 @@ static bool RS485PrechargeRequired() {
 static bool RS485Unplugged() {
     return State == STATE_A && pilot == PILOT_12V &&
         !PilotDisconnected && !CPDutyOverride &&
-        digitalRead(PIN_CPOFF) == LOW && !Contactor1CommandedOn.load();
+        PilotCommandedEnabled() && ContactorsCommandedOpen();
 }
 static bool RS485PrechargeSuspended() {
     return RS485PrechargeRequired() && RS485Unplugged();
@@ -791,7 +829,7 @@ static void UpdateApiMainsMeterIdle() {
     // unplugged voltage during a deliberate pilot disconnect.
     const bool suspend = managed && State == STATE_A && pilot == PILOT_12V &&
         !PilotDisconnected && !CPDutyOverride &&
-        digitalRead(PIN_CPOFF) == LOW && !Contactor1CommandedOn.load();
+        PilotCommandedEnabled() && ContactorsCommandedOpen();
     if (managed == wasManaged && suspend == bool(generation & 1u)) return;
     wasManaged = managed;
     if (managed && !suspend) MainsMeter.setTimeout(COMM_TIMEOUT); // wake grace, not freshness
@@ -804,6 +842,9 @@ static void UpdateApiMainsMeterIdle() {
 #endif
 
 void setState(uint8_t NewState) { //c
+    // Do not energize if the essential tasks failed to start, or a reboot is pending.
+    if (NewState == STATE_C && State != STATE_C &&
+        (!EssentialTasksReady() || shouldReboot)) return;
     if (State != NewState) {
         char Str[50];
         snprintf(Str, sizeof(Str), "%02d:%02d:%02d STATE %s -> %s\n",timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec, StrStateName[State], StrStateName[NewState] );
@@ -823,7 +864,7 @@ void setState(uint8_t NewState) { //c
             // fall through
         case STATE_A:                                                           // State A1
             SetContactor1(false);
-            CONTACTOR2_OFF;
+            SetContactor2(false);
             SetCPDuty(1024);                                                    // PWM off,  channel 0, duty cycle 100%
             timerAlarmWrite(timerA, PWM_100, true);                             // Alarm every 1ms, auto reload
             timerAlarmEnable(timerA);                                           // Re-enable alarm in case it was disabled by a single-shot fire
@@ -850,7 +891,7 @@ void setState(uint8_t NewState) { //c
             DisconnectTimeCounter = -1;                                         // Disable Disconnect timer. Car is connected
             SetCPDuty(1024); //TODO try 0 to emulate STATE_E
             SetContactor1(false);
-            CONTACTOR2_OFF;
+            SetContactor2(false);
             break;
         case STATE_MODEM_WAIT:
             PILOT_CONNECTED;
@@ -871,7 +912,7 @@ void setState(uint8_t NewState) { //c
             DisconnectTimeCounter = -1;                                         // Disable Disconnect timer. Car is connected
 #endif
             SetContactor1(false);
-            CONTACTOR2_OFF;
+            SetContactor2(false);
             timerAlarmWrite(timerA, PWM_95, false);                             // Enable Timer alarm, set to diode test (95%)
             break;
         case STATE_C:                                                           // State C2
@@ -888,10 +929,10 @@ void setState(uint8_t NewState) { //c
 
             SetContactor1(true);
             if (!Force_Single_Phase_Charging()) {                               // Force_Single_Phase_Charging will check Nr_Of_Phases_Charging when the Contact2 menu option is set to 'AUTO' 
-                CONTACTOR2_ON;                                                  // Contactor2 ON
+                SetContactor2(true);                                                  // Contactor2 ON
                 Nr_Of_Phases_Charging = 3;
             } else {
-                CONTACTOR2_OFF;
+                SetContactor2(false);
                 Nr_Of_Phases_Charging = 1;                                      // keep track of the nr of phases which are active
             }    
             setSolarStopTimer(0);
@@ -1697,7 +1738,7 @@ void Timer1S_singlerun(void) {
 #endif
        ) clearErrorFlags(CT_NOCOMM);
 
-    if ((ErrorFlags & EV_NOCOMM) && EVMeter.Timeout) clearErrorFlags(EV_NOCOMM);
+    if ((ErrorFlags & EV_NOCOMM) && EVMeter.Timeout && !LocalEVMeterUsesContactor()) clearErrorFlags(EV_NOCOMM);
 
     if ((ErrorFlags & CIRCUIT_NOCOMM) && CircuitMeter.Timeout
 #if SMART_EVSE_IDLE_POWER_SAVE
@@ -2665,6 +2706,13 @@ void Timer10ms_singlerun(void) {
     ExtSwitch.CheckSwitch();
     // sample the Pilot line
     pilot = Pilot();
+    // A user must explicitly acknowledge a downstream meter fault while
+    // unplugged. Acknowledge only EV_NOCOMM; never energize for a recovery test.
+    if (evMeterAckRequested.exchange(false) && CanChangeIdleSettings() &&
+        LocalEVMeterUsesContactor() && (ErrorFlags & EV_NOCOMM)) {
+        EVMeter.setTimeout(0);
+        clearErrorFlags(EV_NOCOMM);
+    }
 #if SMART_EVSE_IDLE_POWER_SAVE
     UpdateApiMainsMeterIdle();
     UpdateRS485Idle();
@@ -2755,9 +2803,16 @@ void Timer10ms_singlerun(void) {
 #endif
                ) {
                 if (EVMeter.Type && EVMeter.ResetKwh) {
-                    EVMeter.EnergyMeterStart = EVMeter.Energy;              // store kwh measurement at start of charging.
-                    EVMeter.EnergyCharged = EVMeter.Energy - EVMeter.EnergyMeterStart; // Calculate Energy
-                    EVMeter.ResetKwh = 0;                                   // clear flag, will be set when disconnected from EVSE (State A)
+                    if (LocalEVMeterUsesContactor()) {
+                        // 3 = take the baseline from the first import-energy response
+                        // after the meter has powered up. Do not count historical kWh.
+                        EVMeter.ResetKwh = 3;
+                        EVMeter.EnergyCharged = 0;
+                    } else {
+                        EVMeter.EnergyMeterStart = EVMeter.Energy;
+                        EVMeter.EnergyCharged = 0;
+                        EVMeter.ResetKwh = 0;
+                    }
                 }
                 // Load Balancing : Node
                 if (LoadBl > 1) {
@@ -2860,29 +2915,41 @@ void Timer10ms_singlerun(void) {
 
 
 void Timer10ms(void * parameter) {
-    // infinite loop
+    TickType_t deadline = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(10);
     while(1) {
         Timer10ms_singlerun();
         // Pause the task for 10ms
-        vTaskDelay(10 / portTICK_PERIOD_MS);
+        // Do not run catch-up bursts after an overrun.
+        if (TickType_t(xTaskGetTickCount() - deadline) >= period)
+            deadline = xTaskGetTickCount();
+        vTaskDelayUntil(&deadline, period);
     } // while(1) loop
 }
 
 void Timer100ms(void * parameter) {
-    // infinite loop
+    TickType_t deadline = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(100);
     while(1) {
         Timer100ms_singlerun();
         // Pause the task for 100ms
-        vTaskDelay(100 / portTICK_PERIOD_MS);
+        // Do not run catch-up bursts after an overrun.
+        if (TickType_t(xTaskGetTickCount() - deadline) >= period)
+            deadline = xTaskGetTickCount();
+        vTaskDelayUntil(&deadline, period);
     } // while(1) loop
 }
 
 void Timer1S(void * parameter) {
-    // infinite loop
+    TickType_t deadline = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(1000);
     while(1) {
         Timer1S_singlerun();
         // Pause the task for 1000ms
-        vTaskDelay(1000 / portTICK_PERIOD_MS);
+        // Do not run catch-up bursts after an overrun.
+        if (TickType_t(xTaskGetTickCount() - deadline) >= period)
+            deadline = xTaskGetTickCount();
+        vTaskDelayUntil(&deadline, period);
     } // while(1) loop
 }
 
