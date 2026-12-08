@@ -660,6 +660,90 @@ static void SetContactor1(bool on) {
 // A generation changes on each suspend/resume and scope change. Bit 0 is
 // the suspension flag. In-flight samples from an old generation cannot
 // authorize charging in a new one. Only the EVSE task changes generation.
+uint8_t RS485IdleSave = 0;
+static std::atomic<uint32_t> rs485Generation{0};
+static std::atomic<uint32_t> rs485WakeMillis{0};
+static std::atomic<uint32_t> rs485MainsFresh{0}, rs485CircuitFresh{0};
+static std::atomic<uint32_t> rs485MainsMillis{0}, rs485CircuitMillis{0};
+
+static bool RS485IdleManaged() {
+    return RS485IdleSave && LoadBl == 0 && !OcppMode;
+}
+static bool RS485MainsRequired() {
+    return RS485IdleManaged() && IsRS485EVMeter(MainsMeter.Type);
+}
+static bool RS485CircuitRequired() {
+    return RS485IdleManaged() && IsRS485EVMeter(CircuitMeter.Type);
+}
+static bool RS485PrechargeRequired() {
+    return RS485MainsRequired() || RS485CircuitRequired();
+}
+static bool RS485Unplugged() {
+    return State == STATE_A && pilot == PILOT_12V &&
+        !PilotDisconnected && !CPDutyOverride &&
+        digitalRead(PIN_CPOFF) == LOW && !Contactor1CommandedOn.load();
+}
+static bool RS485PrechargeSuspended() {
+    return RS485PrechargeRequired() && RS485Unplugged();
+}
+bool RS485TrafficSuspended() {
+    if (!RS485IdleManaged()) return false;
+    if (RS485PrechargeRequired())
+        return RS485Unplugged() || !rs485Generation.load() ||
+            (rs485Generation.load() & 1u) ||
+            uint32_t(millis() - rs485WakeMillis.load()) < 500u;
+    return !Contactor1CommandedOn.load();
+}
+uint32_t RS485SampleToken() {
+    return RS485TrafficSuspended() ? 0u : rs485Generation.load();
+}
+void RS485CurrentSampleReceived(bool mains, uint32_t token) {
+    if (!token || token != rs485Generation.load() || RS485TrafficSuspended()) return;
+    if (mains && RS485MainsRequired()) {
+        rs485MainsMillis.store(millis());
+        rs485MainsFresh.store(token);
+    } else if (!mains && RS485CircuitRequired()) {
+        rs485CircuitMillis.store(millis());
+        rs485CircuitFresh.store(token);
+    }
+}
+static bool RS485MeterFresh(bool mains) {
+    if (!(mains ? RS485MainsRequired() : RS485CircuitRequired())) return true;
+    const uint32_t generation = rs485Generation.load();
+    if (!generation || RS485TrafficSuspended()) return false;
+    const uint32_t sample = mains ? rs485MainsFresh.load() : rs485CircuitFresh.load();
+    const uint32_t stamp = mains ? rs485MainsMillis.load() : rs485CircuitMillis.load();
+    const uint32_t timeout = mains ? COMM_TIMEOUT : COMM_CIRCTIMEOUT;
+    return sample == generation && uint32_t(millis() - stamp) < timeout * 1000u &&
+        (mains ? MainsMeter.Timeout : CircuitMeter.Timeout) != 0 &&
+        rs485Generation.load() == generation;
+}
+bool RS485PrechargeFresh() {
+    return RS485MeterFresh(true) && RS485MeterFresh(false);
+}
+static void UpdateRS485Idle() {
+    static bool oldMains = false, oldCircuit = false, oldSuspend = false;
+    static uint8_t oldMainsType = 0, oldCircuitType = 0;
+    static uint8_t oldMainsAddress = 0, oldCircuitAddress = 0;
+    const bool mains = RS485MainsRequired(), circuit = RS485CircuitRequired();
+    const bool suspend = RS485PrechargeSuspended();
+    if (mains == oldMains && circuit == oldCircuit && suspend == oldSuspend &&
+        oldMainsType == MainsMeter.Type && oldCircuitType == CircuitMeter.Type &&
+        oldMainsAddress == MainsMeter.Address && oldCircuitAddress == CircuitMeter.Address) return;
+    // Allow in-flight requests to drain (RTU response timeout is 150 ms).
+    rs485WakeMillis.store(millis());
+    const uint32_t generation = rs485Generation.load();
+    rs485Generation.store(((generation + 2u) & ~1u) | (suspend ? 1u : 0u));
+    if (mains || oldMains) MainsMeter.setTimeout(mains && suspend ? 0 : COMM_TIMEOUT);
+    if (circuit || oldCircuit) CircuitMeter.setTimeout(circuit && suspend ? 0 : COMM_CIRCTIMEOUT);
+    oldMains = mains; oldCircuit = circuit; oldSuspend = suspend;
+    oldMainsType = MainsMeter.Type; oldCircuitType = CircuitMeter.Type;
+    oldMainsAddress = MainsMeter.Address; oldCircuitAddress = CircuitMeter.Address;
+}
+static bool IdleMetersReadyForCharging() {
+    return ApiMainsMeterReadyForCharging() && (Mode == MODE_NORMAL || RS485PrechargeFresh());
+}
+
 static std::atomic<uint32_t> apiMainsGeneration{2};
 static std::atomic<uint32_t> apiMainsFreshGeneration{0};
 static std::atomic<uint32_t> apiMainsSampleMillis{0};
@@ -899,7 +983,7 @@ uint8_t Pilot() {
 // only runs on the Master or when loadbalancing Disabled
 char IsCurrentAvailable(void) {
 #if SMART_EVSE_IDLE_POWER_SAVE
-    if (!ApiMainsMeterReadyForCharging()) return 0;
+    if (!IdleMetersReadyForCharging()) return 0;
 #endif
     uint8_t n, ActiveEVSE = 0;
     int Baseload, Baseload_Circuit, TotalCurrent = 0;
@@ -1535,12 +1619,13 @@ void Timer1S_singlerun(void) {
     // Mainsmeter defined, and power sharing set to Disabled or Master
     if (MainsMeter.Type && LoadBl < 2) {
 #if SMART_EVSE_IDLE_POWER_SAVE
-        if (!ApiMainsMeterSuspended()) {
+        if (!ApiMainsMeterSuspended() && !(RS485MainsRequired() && RS485PrechargeSuspended())) {
         // If a normal-mode session changes to Smart/Solar without a fresh
         // API sample, stop it rather than regulating from cached currents.
         const bool activeWithoutData = ApiMainsMeterManaged() &&
             State == STATE_C && !ApiMainsMeterFresh();
-        if ((MainsMeter.Timeout == 0 || activeWithoutData) && !(ErrorFlags & CT_NOCOMM) && Mode != MODE_NORMAL) {
+        const bool activeWithoutRS485Data = State == STATE_C && !RS485MeterFresh(true);
+        if ((MainsMeter.Timeout == 0 || activeWithoutData || activeWithoutRS485Data) && !(ErrorFlags & CT_NOCOMM) && Mode != MODE_NORMAL) {
 #else
         if ( MainsMeter.Timeout == 0 && !(ErrorFlags & CT_NOCOMM) && Mode != MODE_NORMAL) { // timeout if current measurement takes > 10 secs
 #endif
@@ -1586,26 +1671,39 @@ void Timer1S_singlerun(void) {
         EVMeter.setTimeout(COMM_EVTIMEOUT);
 
     if (CircuitMeter.Type) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+        if (!(RS485CircuitRequired() && RS485PrechargeSuspended())) {
+        if ((CircuitMeter.Timeout == 0 || (State == STATE_C && !RS485MeterFresh(false))) &&
+            !(ErrorFlags & CIRCUIT_NOCOMM) && Mode != MODE_NORMAL) {
+#else
         if ( CircuitMeter.Timeout == 0 && !(ErrorFlags & CIRCUIT_NOCOMM) && Mode != MODE_NORMAL) {
+#endif
             setErrorFlags(CIRCUIT_NOCOMM);
             setStatePowerUnavailable();
             _LOG_W("Error, Circuit Meter communication error!\n");
         } else {
             if (CircuitMeter.Timeout) CircuitMeter.Timeout--;
         }
+#if SMART_EVSE_IDLE_POWER_SAVE
+        }
+#endif
     } else
         CircuitMeter.setTimeout(COMM_CIRCTIMEOUT);
 
     // Clear communication error, if present
     if ((ErrorFlags & CT_NOCOMM) && MainsMeter.Timeout
 #if SMART_EVSE_IDLE_POWER_SAVE
-        && (!ApiMainsMeterManaged() || ApiMainsMeterFresh())
+        && (!ApiMainsMeterManaged() || ApiMainsMeterFresh()) && RS485MeterFresh(true)
 #endif
        ) clearErrorFlags(CT_NOCOMM);
 
     if ((ErrorFlags & EV_NOCOMM) && EVMeter.Timeout) clearErrorFlags(EV_NOCOMM);
 
-    if ((ErrorFlags & CIRCUIT_NOCOMM) && CircuitMeter.Timeout) clearErrorFlags(CIRCUIT_NOCOMM);
+    if ((ErrorFlags & CIRCUIT_NOCOMM) && CircuitMeter.Timeout
+#if SMART_EVSE_IDLE_POWER_SAVE
+        && RS485MeterFresh(false)
+#endif
+       ) clearErrorFlags(CIRCUIT_NOCOMM);
 
     if (TempEVSE > maxTemp && !(ErrorFlags & TEMP_HIGH))                // Temperature too High?
     {
@@ -2085,6 +2183,14 @@ static unsigned int locktimer = 0, unlocktimer = 0;
 // Once every two seconds started by Timer1s()
 //
 void ModbusRequestLoop() {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    // Keep the regulation tail running with network meters.
+    // Avoid overload calculations using intentionally stale wired inputs.
+    if (RS485TrafficSuspended()) {
+        ModbusRequest = RS485PrechargeRequired() ? 0 : 24;
+        if (!ModbusRequest) return;
+    }
+#endif
 
     static uint8_t PollEVNode = NR_EVSES;
     static uint16_t energytimer = 0;
@@ -2239,7 +2345,7 @@ void ModbusRequestLoop() {
                     }
                 }
                 // Request active energy if Circuitmeter is configured
-                if (CircuitMeter.Type && CircuitMeter.Type != EM_API) {     // EM_API is not a modbus device
+                if (CircuitMeter.Type && CircuitMeter.Type != EM_API && CircuitMeter.Type != EM_HOMEWIZARD) { // network meters are not Modbus devices
                     if (energytimer == 15) {
                         _LOG_D("ModbusRequest %u: Request CircuitMeter Import Active Energy Measurement\n", ModbusRequest);
                         requestEnergyMeasurement(CircuitMeter.Type, CircuitMeter.Address, 0);
@@ -2288,6 +2394,12 @@ void ModbusRequestLoop() {
             default:
                 // slave never gets here
                 // what about normal mode with no meters attached?
+#if SMART_EVSE_IDLE_POWER_SAVE
+                if (RS485PrechargeRequired() && Mode != MODE_NORMAL && !RS485PrechargeFresh()) {
+                    ModbusRequest = 0;
+                    break;
+                }
+#endif
                 CalcBalancedCurrent(0);
                 // No current left, or Overload (2x Maxmains)?
                 if (Mode && (NoCurrent > 2 || MainsMeter.Imeasured > (MaxMains * 20))) { // I guess we don't want to set this flag in Normal mode, we just want to charge ChargeCurrent
@@ -2555,6 +2667,7 @@ void Timer10ms_singlerun(void) {
     pilot = Pilot();
 #if SMART_EVSE_IDLE_POWER_SAVE
     UpdateApiMainsMeterIdle();
+    UpdateRS485Idle();
 #endif
 
     // ############### EVSE State A #################
@@ -2577,7 +2690,7 @@ void Timer10ms_singlerun(void) {
             if (!EVMeter.ResetKwh) EVMeter.ResetKwh = 1;                    // when set, reset EV kWh meter on state B->C change.
         } else if ( pilot == PILOT_9V && ErrorFlags == NO_ERROR
 #if SMART_EVSE_IDLE_POWER_SAVE
-            && ApiMainsMeterReadyForCharging()
+            && IdleMetersReadyForCharging()
 #endif
             && ChargeDelay == 0 && AccessStatus == ON && State != STATE_COMM_B
 #if MODEM
@@ -2611,7 +2724,7 @@ void Timer10ms_singlerun(void) {
                 AccessTimer = 0;
             } else setErrorFlags(LESS_6A);                                   // Not enough power available
 #if SMART_EVSE_IDLE_POWER_SAVE
-        } else if (pilot == PILOT_9V && !ApiMainsMeterReadyForCharging() &&
+        } else if (pilot == PILOT_9V && !IdleMetersReadyForCharging() &&
                    !(ErrorFlags & ~LESS_6A)) {
             // Wait with contactors open; don't pulse CP off just because
             // the first fresh API current sample has not arrived yet.
@@ -2638,7 +2751,7 @@ void Timer10ms_singlerun(void) {
                                                                             // Fixes https://github.com/dingo35/SmartEVSE-3.5/issues/40
             if (DiodeCheck == 1 && ErrorFlags == NO_ERROR && ChargeDelay == 0 && AccessStatus == ON
 #if SMART_EVSE_IDLE_POWER_SAVE
-                && ApiMainsMeterReadyForCharging()
+                && IdleMetersReadyForCharging()
 #endif
                ) {
                 if (EVMeter.Type && EVMeter.ResetKwh) {

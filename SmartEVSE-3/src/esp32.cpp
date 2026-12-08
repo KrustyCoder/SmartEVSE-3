@@ -1306,6 +1306,9 @@ void read_settings() {
         SB2_WIFImode = preferences.getUChar("SB2WIFImode",SB2_WIFI_MODE);
         RFIDReader = preferences.getUChar("RFIDReader",RFID_READER);
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+        RS485IdleSave = preferences.getUChar("RS485IdleSave", 0) == 1;
+#endif
         MainsMeter.Type = preferences.getUChar("MainsMeter", MAINS_METER);
         MainsMeter.Address = preferences.getUChar("MainsMAddress",MAINS_METER_ADDRESS);
         strncpy(MainsMeter.DeviceHostName, preferences.getString("MainsHostName", "").c_str(), sizeof(MainsMeter.DeviceHostName));
@@ -1391,6 +1394,9 @@ void write_settings(void) {
     PREFS_PUT_UCHAR_IF_CHANGED("SB2WIFImode", SB2_WIFImode);
     PREFS_PUT_UCHAR_IF_CHANGED("RFIDReader", RFIDReader);
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+    PREFS_PUT_UCHAR_IF_CHANGED("RS485IdleSave", RS485IdleSave);
+#endif
     PREFS_PUT_UCHAR_IF_CHANGED("MainsMeter", MainsMeter.Type);
     PREFS_PUT_UCHAR_IF_CHANGED("MainsMAddress", MainsMeter.Address);
     PREFS_PUT_STRING_IF_CHANGED("MainsHostName", MainsMeter.DeviceHostName);
@@ -1615,7 +1621,7 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         // Avoids ~3 KB heap churn every few seconds when the web statuspage polls.
 #if SMART_EVSE_IDLE_POWER_SAVE
         // Reserve additional space for the power-saving status fields.
-        static DynamicJsonDocument doc(3264);
+        static DynamicJsonDocument doc(3392);
 #else
         static DynamicJsonDocument doc(3072); // https://arduinojson.org/v6/assistant/
 #endif
@@ -1697,6 +1703,9 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["settings"]["solar_stop_time"] = StopTime;
         doc["settings"]["enable_C2"] = StrEnableC2[EnableC2];
         doc["settings"]["mains_meter"] = EMConfig[MainsMeter.Type].Desc;
+#if SMART_EVSE_IDLE_POWER_SAVE
+        doc["settings"]["rs485_idle_save"] = RS485IdleSave;
+#endif
         doc["settings"]["starttime"] = (DelayedStartTime.epoch2 ? DelayedStartTime.epoch2 + EPOCH2_OFFSET : 0);
         doc["settings"]["stoptime"] = (DelayedStopTime.epoch2 ? DelayedStopTime.epoch2 + EPOCH2_OFFSET : 0);
         doc["settings"]["repeat"] = DelayedRepeat;
@@ -1814,6 +1823,8 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         doc["power_saving"]["idle_active"] = IdlePowerDisplayRequested();
         doc["power_saving"]["mains_meter_suspended"] = ApiMainsMeterSuspended();
         doc["power_saving"]["mains_meter_fresh"] = ApiMainsMeterFresh();
+        doc["power_saving"]["rs485_suspended"] = RS485TrafficSuspended();
+        doc["power_saving"]["rs485_precharge_ready"] = RS485PrechargeFresh();
 #endif
 
         doc["color"]["off"]["R"] = ColorOff[0];
@@ -1842,6 +1853,18 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         }
         DynamicJsonDocument doc(512); // https://arduinojson.org/v6/assistant/
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+        if (request->hasParam("rs485_idle_save")) {
+            const String value = request->getParam("rs485_idle_save")->value();
+            if ((value == "0" || value == "1") && State == STATE_A && pilot == PILOT_12V && LoadBl == 0 && !OcppMode) {
+                RS485IdleSave = value == "1";
+                shadowPrefs.markUChar("RS485IdleSave", &RS485IdleSave);
+                doc["rs485_idle_save"] = RS485IdleSave;
+            } else {
+                doc["rs485_idle_save"] = "Change only while unplugged, standalone, OCPP off (0 or 1)";
+            }
+        }
+#endif
         if(request->hasParam("backlight")) {
             int backlight = request->getParam("backlight")->value().toInt();
             BacklightTimer = backlight * BACKLIGHT;

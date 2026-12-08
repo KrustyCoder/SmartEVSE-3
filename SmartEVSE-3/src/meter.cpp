@@ -536,18 +536,29 @@ void Meter::setTimeout(uint8_t NewTimeout) {
 
 // Calls appropriate measurement from response
 void Meter::ResponseToMeasurement(ModBus MB) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    const uint32_t sampleToken = RS485SampleToken();
+#endif
     if (MB.Type == MODBUS_RESPONSE) {
         if (MB.Register == EMConfig[Type].IRegister) {
             if (Address == MainsMeter.Address) {
-                if (receiveCurrentMeasurement(MB)) {
-                    setTimeout(COMM_TIMEOUT);
-                }
+                const bool valid = receiveCurrentMeasurement(MB);
                 CalcIsum();
-            } else if (Address == CircuitMeter.Address) {
-                if (receiveCurrentMeasurement(MB)) {
-                    setTimeout(COMM_CIRCTIMEOUT);
+                if (valid) {
+                    setTimeout(COMM_TIMEOUT);
+#if SMART_EVSE_IDLE_POWER_SAVE
+                    if (this == &MainsMeter) RS485CurrentSampleReceived(true, sampleToken);
+#endif
                 }
+            } else if (Address == CircuitMeter.Address) {
+                const bool valid = receiveCurrentMeasurement(MB);
                 CalcImeasured();
+                if (valid) {
+                    setTimeout(COMM_CIRCTIMEOUT);
+#if SMART_EVSE_IDLE_POWER_SAVE
+                    if (this == &CircuitMeter) RS485CurrentSampleReceived(false, sampleToken);
+#endif
+                }
             } else if (Address == EVMeter.Address) {
                 if (receiveCurrentMeasurement(MB)) {
                     setTimeout(COMM_EVTIMEOUT);

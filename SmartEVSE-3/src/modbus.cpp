@@ -51,6 +51,9 @@ extern ModbusMessage response;
  * @param uint16_t data
  */
 void ModbusSend8(uint8_t address, uint8_t function, uint16_t reg, uint16_t data) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    if (RS485TrafficSuspended()) return;
+#endif
     // 0x12345678 is a token to keep track of modbus requests/responses.
     // token: first byte address, second byte function, third and fourth reg
     uint32_t token;
@@ -109,6 +112,9 @@ void ModbusWriteSingleRequest(uint8_t address, uint16_t reg, uint16_t value) {
  * @param uint8_t count of data
  */
 void ModbusWriteMultipleRequest(uint8_t address, uint16_t reg, uint16_t *values, uint8_t count) {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    if (RS485TrafficSuspended()) return;
+#endif
 
     MB.RequestAddress = address;
     MB.RequestFunction = 0x10;

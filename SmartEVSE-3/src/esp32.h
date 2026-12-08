@@ -241,6 +241,11 @@ bool ApiMainsMeterFresh();
 bool ApiMainsMeterReadyForCharging();
 uint32_t ApiMainsMeterSampleToken();
 void ApiMainsMeterSampleReceived(uint32_t token);
+extern uint8_t RS485IdleSave;
+bool RS485TrafficSuspended();
+bool RS485PrechargeFresh();
+uint32_t RS485SampleToken();
+void RS485CurrentSampleReceived(bool mains, uint32_t token);
 #endif
 uint8_t setItemValue(uint8_t nav, uint16_t val);
 uint16_t getItemValue(uint8_t nav);
