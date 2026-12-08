@@ -1561,7 +1561,12 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
 
         // Static doc: allocated once on first /settings GET, reused forever.
         // Avoids ~3 KB heap churn every few seconds when the web statuspage polls.
+#if SMART_EVSE_IDLE_POWER_SAVE
+        // Reserve additional space for the power-saving status fields.
+        static DynamicJsonDocument doc(3200);
+#else
         static DynamicJsonDocument doc(3072); // https://arduinojson.org/v6/assistant/
+#endif
         doc.clear();
         doc["version"] = String(VERSION);
         doc["serialnr"] = serialnr;
@@ -1749,6 +1754,13 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
         
         doc["backlight"]["timer"] = BacklightTimer;
         doc["backlight"]["status"] = backlight;
+#if SMART_EVSE_IDLE_POWER_SAVE
+        // Report the live CPU clock and the controller's commanded sleep
+        // state without touching LCD hardware or resetting BacklightTimer.
+        doc["power_saving"]["cpu_frequency_mhz"] = getCpuFrequencyMhz();
+        doc["power_saving"]["lcd_sleeping"] = GLCD_IsSleeping();
+        doc["power_saving"]["idle_active"] = IdlePowerDisplayRequested();
+#endif
 
         doc["color"]["off"]["R"] = ColorOff[0];
         doc["color"]["off"]["G"] = ColorOff[1];

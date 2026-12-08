@@ -14,6 +14,22 @@ WiFi station mode is selected at boot if WiFi was disabled in settings; an exist
 
 The status API exposes `eth.disabled_at_boot` in the experimental build. This is PHY sleep, not physical supply disconnection; measure power savings on the actual add-on. Verify cold boot and ESP32-only reboot with a working link, no cable, slow switch, WiFi credentials, LCD and button operation, and MQTT/API connectivity.
 
+## Remote power-saving diagnostics
+
+The experimental firmware exposes a read-only `power_saving` object through `GET /settings`:
+```json
+{
+  "power_saving": {
+    "cpu_frequency_mhz": 160,
+    "lcd_sleeping": true,
+    "idle_active": true
+  }
+}
+```
+`cpu_frequency_mhz` is read from the ESP32 CPU clock API, not inferred from the idle request. `lcd_sleeping` reports the LCD driver's commanded sleep state, not measured display current. `idle_active` reports the qualified idle-power request; the actual CPU frequency may differ if a clock transition fails. The display can be asleep independently of this request, for example during charging or while waiting for solar surplus. Polling this endpoint does not reset the LCD backlight timer or change idle eligibility, but frequent network traffic can reduce WiFi power savings.
+
+Example: `curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight}'`.
+
 ## Display and LED idle behaviour
 
 The LCD has an independent 120-second inactivity timeout, including with a vehicle connected, charging or waiting for power. When the backlight expires, the LCD task puts the ST7565 into power-save mode (0xAE then 0xA5) and stops refreshes. Ordinary plug-in, charging, mode and contactor transitions do not wake it. The RGB status LED is off only during the separate fault-free unplugged CPU idle mode; charging and fault indications remain active. Any button press resets the display timer even with LCD lock enabled; the existing menu lock is unchanged. Real faults (not LESS_6A waiting for power), a button, backlight API request or a UI operation requiring visibility wake the LCD. OCPP and modem UI and CP overrides are excluded from display sleep. LCD reset requests during sleep are deferred until wake, with the original 200 ms transient settling interval checked without blocking. Both direct SPI and Ethernet/LCD bridge paths need bench validation. The web LCD preview may show the last frame during sleep. The LCD controller is in power-save mode, not physically disconnected from its supply.
