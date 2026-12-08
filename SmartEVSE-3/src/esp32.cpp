@@ -22,6 +22,11 @@ char RequiredEVCCID[32] = "";                                               // R
 #include <LittleFS.h>
 
 #include <WiFi.h>
+#if SMART_EVSE_IDLE_POWER_SAVE
+#include <esp_wifi.h>
+#include "esp32-hal-cpu.h"
+#include "idle_power.h"
+#endif
 #include "network_common.h"
 #include "esp_ota_ops.h"
 #include "mbedtls/md_internal.h"
@@ -3407,7 +3412,78 @@ static void homewizard_task(void *parameter) {
     xSemaphoreGive(homewizardWakeSem);
 }
 
+#if SMART_EVSE_IDLE_POWER_SAVE
+// Run only in the main loop, not in an ISR or the control-pilot task.
+// Keep all EVSE tasks, networking and peripherals running. No light/deep sleep.
+static void idlePowerLoop() {
+    static IdlePowerGate gate;
+    static bool idle = false;
+    static uint32_t normalCpuMHz = 0;
+    static bool restoreWifi = false;
+    static wifi_ps_type_t normalWifiPS = WIFI_PS_NONE;
+    static uint32_t lastCheck = 0;
+    const uint32_t now = millis();
+    if (uint32_t(now - lastCheck) < 100) return;
+    lastCheck = now;
+
+    const wifi_mode_t wifiMode = WiFi.getMode();
+    const bool eligible = LoadBl == 0 && !OcppMode &&
+        State == STATE_A && pilot == PILOT_12V && !CPDutyOverride &&
+        digitalRead(PIN_CPOFF) == LOW &&
+        digitalRead(PIN_SSR) == LOW && digitalRead(PIN_SSR2) == LOW &&
+        ErrorFlags == NO_ERROR && BacklightTimer == 0 &&
+        !shouldReboot && !Update.isRunning() &&
+        wifiMode != WIFI_AP && wifiMode != WIFI_AP_STA;
+
+    const bool save = gate.update(now, eligible);
+    if (!save) {
+        if (idle) {
+            // Restore the original CPU setting, not a hard-coded frequency.
+            if (normalCpuMHz != 0 && getCpuFrequencyMhz() != normalCpuMHz &&
+                !setCpuFrequencyMhz(normalCpuMHz)) {
+                _LOG_W("Idle power: CPU restore failed, will retry\n");
+                return;
+            }
+            idle = false;
+            _LOG_A("Idle power: normal operation\n");
+        }
+        // Restore only a Wi-Fi setting we actually changed. A stopped
+        // Wi-Fi driver can have reset its own power-save configuration.
+        if (restoreWifi) {
+            if (wifiMode == WIFI_OFF) restoreWifi = false;
+            else if (esp_wifi_set_ps(normalWifiPS) == ESP_OK) restoreWifi = false;
+        }
+        return;
+    }
+
+    if (!idle) {
+        normalCpuMHz = getCpuFrequencyMhz();
+        // 240 and 160 MHz both keep APB at 80 MHz on the original ESP32.
+        // Do not downclock below 160 MHz or change peripheral clock sources.
+        if (normalCpuMHz == 240 && !setCpuFrequencyMhz(160)) {
+            _LOG_W("Idle power: CPU reduction failed\n");
+        }
+        idle = true;
+        _LOG_A("Idle power: network-preserving standby\n");
+    }
+
+    // Wi-Fi minimum modem sleep preserves association and receives at DTIM.
+    // It may already be enabled by the Arduino/IDF default.
+    if (wifiMode == WIFI_STA && WiFi.isConnected() && !restoreWifi) {
+        wifi_ps_type_t currentPS;
+        if (esp_wifi_get_ps(&currentPS) == ESP_OK && currentPS == WIFI_PS_NONE &&
+            esp_wifi_set_ps(WIFI_PS_MIN_MODEM) == ESP_OK) {
+            normalWifiPS = currentPS;
+            restoreWifi = true;
+        }
+    }
+}
+#endif
+
 void loop() {
+#if SMART_EVSE_IDLE_POWER_SAVE
+    idlePowerLoop();
+#endif
 
     network_loop();
     homewizard_loop();
