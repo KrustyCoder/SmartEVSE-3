@@ -1,6 +1,6 @@
 # Experimental idle power saving
 
-This branch is independent of the contactor-powered EV meter fix. Build from the SmartEVSE-3 directory with `pio run -e low-power-idle`. The normal `release` build has no idle-power changes enabled.
+This combined branch includes the contactor-powered RS485 EV meter fix as well as the experimental idle power-saving changes. Build from the SmartEVSE-3 directory with `pio run -e low-power-idle`. The normal `release` build has no idle-power changes enabled.
 
 ## Implemented
 
