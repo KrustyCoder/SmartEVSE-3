@@ -25,6 +25,7 @@
 #include <stdlib.h>
 #include "driver/uart.h"
 #include "modbus.h"
+#include "esp32.h"
 
 struct ModBus MB;
 
