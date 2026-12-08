@@ -24,13 +24,17 @@ The experimental firmware exposes a read-only `power_saving` object through `GET
     "lcd_sleeping": true,
     "idle_active": true,
     "mains_meter_suspended": true,
-    "mains_meter_fresh": false
+    "mains_meter_fresh": false,
+    "rs485_suspended": true,
+    "rs485_precharge_ready": true
   }
 }
 ```
 `cpu_frequency_mhz` is read from the ESP32 CPU clock API, not inferred from the idle request. `lcd_sleeping` reports the LCD driver's commanded sleep state, not measured display current. `idle_active` reports the qualified idle-power request; the actual CPU frequency may differ if a clock transition fails. The display can be asleep independently of this request, for example during charging or while waiting for solar surplus. Polling this endpoint does not reset the LCD backlight timer or change idle eligibility, but frequent network traffic can reduce WiFi power savings.
 
-Example: `curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight}'`.
+The example assumes the optional RS485 saving is enabled and no wired mains or circuit meter is required before charging. If wired precharge inputs are suspended, `rs485_precharge_ready` is false until valid new measurements arrive.
+
+Example: `curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight, rs485_idle_save: .settings.rs485_idle_save}'`.
 
 ## API mains meter idle suspension
 
@@ -69,7 +73,7 @@ This is not deep sleep. Wi-Fi can already use minimum modem sleep by default; me
 ## Bench validation checklist
 
 1. Build normal release and low-power-idle environments. Compare standby watts at the AC input.
-2. Keep API mains updates running while idle. Verify MQTT, HTTP, watchdogs, scheduling and Wi-Fi reconnect/provisioning.
+2. Keep the external API mains publisher running while idle; verify the charger unsubscribes only from its mains topic in the supported configuration, resumes on plug-in, and rejects stale/retained readings for charging. Verify MQTT, HTTP, watchdogs, scheduling and Wi-Fi reconnect/provisioning.
 3. Confirm no change to CP waveform or contactor commands with an oscilloscope; plug/unplug repeatedly, including during CPU clock transitions.
 4. Verify State B/C, phase switching, controlled stop, RCM/temperature faults and API mains timeout responses.
 5. Check clock restore, fault/status indications, display/button response, OTA and long-running stability. Confirm no idle entry for connected cars or excluded operating modes.

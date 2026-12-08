@@ -39,6 +39,43 @@ Communication between the SmartEVSE(s) / Sensorbox or kWh meters is done over RS
 - Operating voltage: 110-240 Vac
 - Dimensions (W x D x H):  52 x 91 x 58 mm (width: 3 DIN modules)
 
+# New in the combined low-power firmware
+
+This fork's [combined branch](https://github.com/KrustyCoder/SmartEVSE-3/tree/feature/idle-power-and-ev-meter-fix) adds a contactor-powered EV meter fix and experimental standby optimizations for SmartEVSE v3. The Docker build defaults to the `low-power-idle` environment; `release` includes the EV meter fix without the additional power-saving features.
+
+| Feature | Behaviour |
+| --- | --- |
+| Contactor-powered RS485 EV meter | Suspend local EV meter requests and its watchdog while contactor 1 is off; wait five seconds after closing before polling. Intended for a meter supplied downstream of contactor 1. |
+| CPU and Wi-Fi idle | After 60 seconds of eligible unplugged idle with the backlight expired, reduce a 240 MHz CPU to 160 MHz and enable minimum Wi-Fi modem sleep if previously disabled. Restore the original settings on activity. MQTT, HTTP and safety monitoring continue. |
+| LCD power saving | Put the LCD controller into sleep after inactivity, including during charging and solar-surplus waiting. Buttons, faults and relevant UI operations wake it. The RGB LED is off during fault-free unplugged CPU idle, not during charging. |
+| Ethernet boot power saving | On EtherLCD hardware, put the CH390D PHY to sleep if no negotiated link is detected at boot. Use Wi-Fi; reboot with a working cable/link to restore Ethernet. |
+| API mains-meter MQTT suspension | For standalone ESP-MQTT installations with an API mains meter and OCPP disabled, unsubscribe from the mains topic while unplugged, keep other control topics available, and require a fresh valid reading before Smart/Solar charging resumes. |
+| Optional RS485 idle power saving | Enable in **System → RS485 idle power saving**. Wired mains or circuit meters resume on vehicle connection; with only network/disabled mains and circuit meters, RS485 traffic resumes when contactor 1 closes. Includes hover help and a persistent setting. Defaults to off. |
+
+The optional RS485 setting suspends traffic, not the physical transceiver supply. Load balancing and OCPP are excluded from the optional RS485 and API mains-meter suspension. CPU idle also requires standalone operation and excludes OCPP. These changes do not implement ESP32 deep sleep or guarantee a particular energy saving. The contactor-powered EV meter fix assumes the stated wiring, including in the `release` build.
+
+## Build the combined firmware
+
+See the [step-by-step Docker build guide](docs/docker-build.md) for cloning the branch, prerequisites, compile logs, build options, artifact verification and firmware update instructions.
+
+```sh
+git clone --branch feature/idle-power-and-ev-meter-fix https://github.com/KrustyCoder/SmartEVSE-3.git
+cd SmartEVSE-3
+docker buildx build --platform linux/amd64 --progress=plain --output type=local,dest=./dist/low-power-idle .
+```
+
+The unsigned application firmware is exported to `dist/low-power-idle/firmware.bin`.
+
+## Monitor power saving
+
+```sh
+curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight, rs485_idle_save: .settings.rs485_idle_save}'
+```
+
+The experimental API exposes CPU frequency, LCD sleep, CPU idle request, API mains-meter suspension/freshness, RS485 traffic suspension and precharge readiness, plus Ethernet boot PHY status. The [power-saving documentation](docs/idle-power-saving.md) explains the fields, setting, limitations and bench tests.
+
+**Experimental firmware:** an earlier combined revision compiled successfully; the current feature set still needs a successful rebuild and controlled hardware validation. Do not rely on it for unattended charging until the applicable tests pass. Keep known-good firmware available for rollback.
+
 # Privacy first
 
 - SmartEVSE will work perfectly fine without a internet connection.
@@ -64,6 +101,8 @@ After updating the firmware, you can access the status page again using the norm
 [Configuration](docs/configuration.md)<br>
 [Operation](docs/operation.md)<br>
 [Building and Flashing the firmware](docs/building_flashing.md)<br>
+[Docker build guide for the combined branch](docs/docker-build.md)<br>
+[Low-power features, API and bench tests](docs/idle-power-saving.md)<br>
 
 # SmartEVSE App
 

@@ -1,16 +1,57 @@
 # Build SmartEVSE-3 with Docker
 
-Run these commands from the **repository root**, not the nested `SmartEVSE-3` directory. Docker with BuildKit/buildx is required (included with current Docker Desktop). No local Python, PlatformIO or ESP32 SDK installation is needed.
+[Back to README](../README.md) · [Power-saving features and testing](idle-power-saving.md)
 
-## Combined firmware (default)
+## 1. Prerequisites
+
+Install Git and Docker with the BuildKit/buildx plugin (included with current Docker Desktop). On Linux use the Docker/buildx packages appropriate for your distribution. The build downloads its own Python, PlatformIO and ESP32 SDK; no local installation of these is necessary. Internet access is needed to download dependencies.
+
+Verify:
 
 ```sh
-docker buildx build --platform linux/amd64 --output type=local,dest=./dist/low-power-idle .
+git --version
+docker version
+docker buildx version
+docker buildx inspect --bootstrap
 ```
+
+If Docker reports an unknown `--platform` flag or does not recognize `buildx`, check that the buildx plugin is installed and the Docker daemon is running. On Arch Linux the package is commonly `docker-buildx`; with Docker's official Debian/Ubuntu repository it is `docker-buildx-plugin`. Use the correct package for your installation.
+
+## 2. Clone or update the combined branch
+
+```sh
+git clone --branch feature/idle-power-and-ev-meter-fix https://github.com/KrustyCoder/SmartEVSE-3.git
+cd SmartEVSE-3
+```
+
+For an existing checkout, commit or stash your local edits first, then:
+
+```sh
+git switch feature/idle-power-and-ev-meter-fix
+git pull --ff-only
+git rev-parse --short HEAD
+```
+
+Run the following Docker commands from the **repository root** (where the Dockerfile is located), not the nested `SmartEVSE-3` source directory.
+
+## 3. Combined firmware (default)
+
+In Bash, use plain BuildKit output, capture stdout and stderr, and preserve the build exit code:
+
+```bash
+set -o pipefail
+docker buildx build \
+  --platform linux/amd64 \
+  --progress=plain \
+  --output type=local,dest=./dist/low-power-idle . \
+  2>&1 | tee build.log
+```
+
+Look for PlatformIO's `SUCCESS` result for `low-power-idle`, a successful Docker exit status, and the exported artifacts. A failed build may leave older files in the output directory; do not flash an old artifact by mistake. For a clean export use a new destination directory (for example `./dist/low-power-idle-$(git rev-parse --short HEAD)`).
 
 The default build environment is `low-power-idle`, so both the contactor-powered EV meter fix and the experimental idle/display power saving are included. The first build downloads the ESP32 toolchain and libraries; subsequent builds reuse the project-specific PlatformIO cache. On ARM hosts, the linux/amd64 builder requires emulation (normally included with Docker Desktop).
 
-## Other build options
+## 4. Other build options
 
 Build with the EV meter fix but without the experimental power-saving features:
 
@@ -26,7 +67,7 @@ docker buildx build --platform linux/amd64 --build-arg DBG=1 --build-arg FIRMWAR
 
 `DBG=0` is the default, `DBG=1` enables telnet debugging and `DBG=2` enables USB serial debugging, matching the firmware definitions. The PlatformIO core defaults to 6.1.19 and can be overridden with `--build-arg PLATFORMIO_VERSION=...`. The repository's platform, library versions and custom SDK patches are used as configured in `SmartEVSE-3/platformio.ini`. Some upstream dependencies are not fully pinned, so this is not a guarantee of byte-identical builds.
 
-## Build output
+## 5. Build output
 
 The selected output directory receives:
 
@@ -37,8 +78,46 @@ The selected output directory receives:
 - `build-info.txt` — selected environment, version label, debug setting and PlatformIO core version.
 - `HowToFlash.txt` — the repository's existing update instructions.
 
-Check the checksums in the output directory using `sha256sum -c SHA256SUMS` on Linux. Use a separate output directory for each build variant to avoid mixing old files. Docker's local exporter does not necessarily remove stale files.
+Verify the exported files on Linux:
+
+```sh
+ls -lh dist/low-power-idle/
+cat dist/low-power-idle/build-info.txt
+(cd dist/low-power-idle && sha256sum -c SHA256SUMS)
+```
+
+Use a separate output directory for each build variant to avoid mixing old files. Docker's local exporter does not necessarily remove stale files. A matching checksum confirms file integrity, not hardware compatibility or safety.
+
+## 6. Warnings, errors and troubleshooting
+
+```sh
+# Remove ANSI color escapes and keep relevant compiler diagnostics.
+sed -E 's/\x1B\[[0-9;]*[mK]//g' build.log \
+  | grep -Ei -B 5 -A 8 'warning:|error:|undefined reference|FAILED' > build-issues.log
+
+# Inspect the actual source error, not just the Docker failure summary.
+grep -inE 'error:|undefined reference|FAILED' build-issues.log
+tail -n 100 build.log
+```
+
+A Dockerfile line 24 failure identifies the multi-command build step, not necessarily a problem in Dockerfile. Look earlier for the first compiler error and its file/line. Warnings alone do not prove failure; the final build and export must succeed.
+
+To force recompilation if Docker cached the build layer, repeat the build with `--no-cache`. The project-specific PlatformIO cache mount can still reuse downloaded SDK packages. Normally a source edit after `git pull` invalidates the relevant Docker layers automatically.
+
+## 7. Update an existing charger
 
 The container does not flash a connected device, access serial devices, sign binaries, or upload firmware anywhere. Signing keys are not needed for compilation. For an update of an existing charger, the application firmware is the relevant file; do not use bootloader or partition images as web OTA updates. If the device requires signed firmware, use its authorized signing process; do not bypass signature verification.
 
-Both features are experimental and require full compilation and bench testing before deployment. Review the [idle-power test checklist](idle-power-saving.md), and check RS485 meter startup and watchdog behaviour with the physical contactors and meter.
+For a compatible existing controller, with the vehicle unplugged and the charger safely out of service, open `http://CHARGER_IP/update`. Select the newly built application `firmware.bin`, only if the device's authorized update policy accepts it. Follow the update result and allow the device to reboot. Preserve the previous known-good firmware and configuration. Do not interrupt power during the update. For USB/initial flashing and recovery, use the [existing flashing documentation](building_flashing.md).
+
+## 8. Verify the firmware after updating
+
+Open the normal charger web interface and check the version. To read the diagnostic fields:
+
+```sh
+curl -fsS http://CHARGER_IP/settings | jq '{power_saving, eth, backlight, rs485_idle_save: .settings.rs485_idle_save}'
+```
+
+The optional RS485 setting is off by default. Change it in the System section while unplugged on a standalone charger with OCPP disabled. See the [power-saving guide](idle-power-saving.md) for exact behaviour and API examples.
+
+Compilation is not proof of correct charging or safety behaviour. An earlier combined revision compiled successfully; the latest changes require a fresh successful build and controlled bench validation. Review the [idle-power test checklist](idle-power-saving.md), including contactor-powered meter startup, fresh mains/circuit data interlocks, normal charging, communication-loss protection, CP timing, RCM, thermal protection and network connectivity. Record measured standby consumption before and after the change.
