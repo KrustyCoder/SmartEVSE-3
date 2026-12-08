@@ -102,6 +102,8 @@
 #define NCR_RST         (1 << 0)    // Software reset
 #define NCR_LBK_MAC     (1 << 1)    // MAC loopback
 
+#define GPR_PHYPD       (1 << 0)    // PHY power-down, CH390DS1 section 5.19
+
 #define NSR_WAKEST      (1 << 5)
 #define NSR_TX2END      (1 << 3)
 #define NSR_TX1END      (1 << 2)
@@ -200,6 +202,14 @@ bool ch390_detect(void);
 // Initialize Ethernet: create MAC/PHY, install driver, create netif, start DHCP.
 // Call only after ch390_detect() returned true.
 esp_err_t ch390_eth_init(void);
+
+#if SMART_EVSE_IDLE_POWER_SAVE
+// Called after detection, before installing the Ethernet driver.
+// True only if no link was seen and PHY power-down was verified.
+// The shared SPI bus and EthPresent remain intact for EtherLCD.
+bool ch390_sleep_if_no_boot_link(void);
+extern bool EthDisabledAtBoot;
+#endif
 
 // Get the Ethernet IP address string (empty if no IP).
 const char* ch390_get_ip(void);

@@ -28,6 +28,9 @@
 bool EthPresent  = false;
 bool EthConnected = false;
 bool EthHasIP    = false;
+#if SMART_EVSE_IDLE_POWER_SAVE
+bool EthDisabledAtBoot = false;
+#endif
 
 static spi_device_handle_t s_spi = NULL;
 static spi_host_device_t   s_spi_host = SPI3_HOST; // VSPI
@@ -848,6 +851,66 @@ bool ch390_detect(void) {
     spi_bus_free(s_spi_host);
     return false;
 }
+
+#if SMART_EVSE_IDLE_POWER_SAVE
+bool ch390_sleep_if_no_boot_link(void) {
+    // No Ethernet task or driver exists yet; no SPI lock is required.
+    // A previous ESP32-only reboot may have left the PHY powered down.
+    if (!EthPresent || !s_spi) return false;
+    constexpr uint32_t LINK_WAIT_MS = 5000;
+    uint8_t gpr = 0, nsr = 0, vid = 0;
+
+    // Preserve GPIO bits; PHY must be awake to observe a negotiated link.
+    if (ch390_reg_read(CH390_GPR, &gpr) != ESP_OK ||
+        ch390_reg_write(CH390_GPR, gpr & ~GPR_PHYPD) != ESP_OK) {
+        _LOG_W("CH390: boot link probe failed; starting normal Ethernet\n");
+        return false;
+    }
+    delay(250); // Allow PHY and any stale link indication to settle.
+
+    const uint32_t started = millis();
+    do {
+        if (ch390_reg_read(CH390_NSR, &nsr) != ESP_OK) {
+            _LOG_W("CH390: link status read failed; starting normal Ethernet\n");
+            return false;
+        }
+        if (nsr & NSR_LINKST) {
+            _LOG_A("CH390: Ethernet link detected at boot\n");
+            return false;
+        }
+        delay(100);
+    } while (uint32_t(millis() - started) < LINK_WAIT_MS);
+
+    // Check chip identity and link one last time, then mask MAC interrupts,
+    // disable RX, and enter documented GPR.PHYPD PHY sleep mode.
+    // On any failure, the normal driver init resets and repowers the chip.
+    if (ch390_reg_read(CH390_VIDL, &vid) != ESP_OK || vid != CH390_VID_L ||
+        ch390_reg_read(CH390_NSR, &nsr) != ESP_OK || (nsr & NSR_LINKST) ||
+        ch390_reg_write(CH390_IMR, 0) != ESP_OK ||
+        ch390_reg_write(CH390_RCR, 0) != ESP_OK ||
+        ch390_reg_write(CH390_ISR, ISR_CLR_STATUS) != ESP_OK ||
+        ch390_reg_write(CH390_GPR, gpr | GPR_PHYPD) != ESP_OK) {
+        _LOG_W("CH390: boot PHY sleep not confirmed; starting normal Ethernet\n");
+        return false;
+    }
+    delay(1);
+    uint8_t verify = 0;
+    if (ch390_reg_read(CH390_GPR, &verify) != ESP_OK ||
+        !(verify & GPR_PHYPD) ||
+        ch390_reg_read(CH390_VIDL, &vid) != ESP_OK || vid != CH390_VID_L) {
+        _LOG_W("CH390: PHY sleep readback failed; starting normal Ethernet\n");
+        return false;
+    }
+
+    EthDisabledAtBoot = true;
+    EthConnected = false;
+    EthHasIP = false;
+    // Do not remove the CH390 SPI device or release the bus: its CS must
+    // remain high for the CH32V003 LCD/button interface.
+    _LOG_A("CH390: no boot link; PHY asleep, WiFi only until reboot\n");
+    return true;
+}
+#endif
 
 // Ethernet event handlers
 static void eth_event_handler(void *arg, esp_event_base_t event_base,

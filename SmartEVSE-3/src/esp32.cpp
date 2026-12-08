@@ -1589,6 +1589,9 @@ bool handle_URI(struct mg_connection *c, struct mg_http_message *hm,  webServerR
 
         doc["eth"]["present"] = EthPresent;
         doc["eth"]["connected"] = EthConnected;
+#if SMART_EVSE_IDLE_POWER_SAVE
+        doc["eth"]["disabled_at_boot"] = EthDisabledAtBoot;
+#endif
         doc["eth"]["has_ip"] = EthHasIP;
         if (EthHasIP) {
             doc["eth"]["ip"] = ch390_get_ip();
@@ -3089,7 +3092,12 @@ void setup() {
     // must be free for the IDF SPI driver to claim via the GPIO matrix.
     if (ch390_detect()) {
         _LOG_A("CH390D Ethernet detected\n");
+#if SMART_EVSE_IDLE_POWER_SAVE
+        // Skip Ethernet driver installation entirely when PHY sleep succeeds.
+        if (!ch390_sleep_if_no_boot_link()) ch390_eth_init();
+#else
         ch390_eth_init();
+#endif
         // Ethernet+LCD board has a CH32V003 that controlls A0/RST/backlight/buttons
         etherlcd_init();
     } else {
@@ -3193,6 +3201,12 @@ void setup() {
     // Read all settings from non volatile memory; MQTTprefix will be overwritten if stored in NVS
     read_settings();                                                            // initialize with default data when starting for the first time
     validate_settings();
+#if SMART_EVSE_IDLE_POWER_SAVE
+    // Select WiFi station mode for this boot if Ethernet was put to sleep.
+    // Keep an explicitly requested provisioning portal available.
+    // Do not explicitly write settings here.
+    if (EthDisabledAtBoot && WIFImode == 0) WIFImode = 1;
+#endif
     ReadRFIDlist();                                                             // Read all stored RFID's from storage
 
     // Note that LittleFS is also used by OCPP
